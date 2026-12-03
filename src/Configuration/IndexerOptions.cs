@@ -1,4 +1,4 @@
-namespace RepoIndexer.Configuration;
+namespace RepoManager.Configuration;
 
 public sealed class IndexerOptions
 {
@@ -24,7 +24,7 @@ public sealed class IndexerOptions
 
     public long MaxFileBytes { get; set; } = 512 * 1024;
 
-    /// <summary>File names / extensions never sent to the embedding model or exposed via read_file.</summary>
+    /// <summary>File names / extensions never sent to the embedding model.</summary>
     public List<string> SensitivePatterns { get; set; } =
         [".env", ".env.*", "*.pem", "*.key", "*.pfx", "*.p12", "id_rsa", "id_ed25519", "*.kdbx", "secrets.json", "appsettings.*.local.json"];
 
@@ -61,6 +61,14 @@ public sealed class ChatOptions
     /// <summary>Prefer user-secrets: Indexer:Chat:ApiKey.</summary>
     public string? ApiKey { get; set; }
     public int RequestTimeoutSeconds { get; set; } = 600;
+    /// <summary>A tool call that is silent (no result, no MCP progress notification) this long is abandoned and the agent is told. 0 = no limit. Overridable per tool.</summary>
+    public int ToolIdleTimeoutSeconds { get; set; } = 120;
+    /// <summary>Hard ceiling for one tool call, progress or not (a per-tool idle override above this raises it). 0 = no limit.</summary>
+    public int ToolMaxTimeoutSeconds { get; set; } = 900;
+    /// <summary>Model requests allowed per turn before the agent pauses and offers Continue. 0 = no limit.</summary>
+    public int MaxModelRequestsPerTurn { get; set; } = 100;
+    /// <summary>Context window of the chat model, for the usage bar in the UI.</summary>
+    public int ContextWindowTokens { get; set; } = 1_000_000;
 }
 
 public sealed class ChunkingOptions

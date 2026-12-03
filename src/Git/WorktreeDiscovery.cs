@@ -1,4 +1,4 @@
-namespace RepoIndexer.Git;
+namespace RepoManager.Git;
 
 public sealed record WorktreeInfo(string Path, string? HeadCommit, string? Branch, bool IsMain, bool IsBare);
 

@@ -1,0 +1,331 @@
+body {
+    --color-body: #1e1e1e;
+    --color-run: darkviolet;
+    --color-read: cornflowerblue;
+    --color-edit: darkgoldenrod;
+    --color-search: cadetblue;
+    --color-tool: #2a3a2a;
+    --color-approve: #2f2a3f;
+    font: 14px system-ui;
+    margin: 0;
+    background: var(--color-body);
+    color: #ddd;
+}
+
+/* Shell + tabs */
+.app {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+}
+
+.tabs {
+    display: flex;
+    gap: 2px;
+    padding: 8px 12px 0;
+    border-bottom: 1px solid #333
+}
+
+.tab {
+    background: transparent;
+    color: #aaa;
+    border-radius: 6px 6px 0 0;
+    padding: 8px 20px
+}
+
+    .tab.active {
+        background: #3a7bd5;
+        color: #fff
+    }
+
+.pane {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+}
+
+    .pane.hidden {
+        display: none
+    }
+
+/* Pages */
+.chat {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    min-height: 0
+}
+
+.page {
+    flex: 1;
+    overflow: auto;
+    padding: 12px;
+    width: 100%;
+    box-sizing: border-box;
+    padding-left: 10%;
+    padding-right: 10%;
+}
+
+/* Chat */
+#log {
+    flex: 1;
+    overflow: auto;
+    padding: 12px
+}
+
+.m {
+    margin: 8px 0;
+    padding: 8px 12px;
+    border-radius: 6px;
+    white-space: pre-wrap;
+    max-width: 900px
+}
+
+.user {
+    background: #2b4a6f;
+    justify-self: end;
+}
+
+.text {
+    background: #2a2a2a
+}
+
+.thinking {
+    background: #262626;
+    color: #999;
+    font-style: italic;
+    border-left: 3px solid #666
+}
+
+.tool {
+    background-color: color-mix(in srgb, var(--color-tool), var(--color-body) 75%);
+    border-left: 3px solid color-mix(in srgb, var(--color-tool), white 10%);
+    font-family: consolas,monospace;
+    font-size: 12px
+}
+
+.builtin {
+    background-color: color-mix(in srgb, var(--color-tool), var(--color-body) 75%);
+    border-left: 3px solid color-mix(in srgb, var(--color-tool), white 10%);
+    font-family: consolas,monospace;
+    font-size: 12px
+}
+
+.builtin.Read {
+    background-color: color-mix(in srgb, var(--color-read), var(--color-body) 75%);
+    border-left: 3px solid color-mix(in srgb, var(--color-read), white 10%);
+}
+
+.builtin.Write, .builtin.Edit {
+    background-color: color-mix(in srgb, var(--color-edit), var(--color-body) 75%);
+    border-left: 3px solid color-mix(in srgb, var(--color-edit), white 10%);
+}
+
+.builtin.Grep, .builtin.Glob {
+    background-color: color-mix(in srgb, var(--color-search), var(--color-body) 75%);
+    border-left: 3px solid color-mix(in srgb, var(--color-search), white 10%);
+}
+
+.builtin.Run {
+    background-color: color-mix(in srgb, var(--color-run), var(--color-body) 75%);
+    border-left: 3px solid color-mix(in srgb, var(--color-run), white 10%);
+}
+
+.builtin.ask, .tool.ask {
+    background-color: var(--color-approve) !important;
+    border-left: 3px solid color-mix(in srgb, var(--color-approve), white 10%) !important;
+}
+
+.error {
+    background: #6f2b2b
+}
+
+.bar {
+    display: flex;
+    gap: 8px;
+    padding: 12px;
+    border-top: 1px solid #333
+}
+
+    .bar textarea {
+        flex: 1;
+        resize: none
+    }
+
+/* Controls */
+textarea, input, select {
+    background: #2a2a2a;
+    color: #ddd;
+    border: 1px solid #444;
+    border-radius: 6px;
+    padding: 6px;
+    font: inherit;
+    box-sizing: border-box
+}
+
+button, select {
+    min-width: fit-content !important
+}
+
+textarea {
+    width: 100%;
+    resize: vertical
+}
+
+button {
+    padding: 6px 14px;
+    border: 0;
+    border-radius: 6px;
+    background: #3a7bd5;
+    color: #fff;
+    cursor: pointer;
+}
+
+    button:disabled {
+        opacity: .5
+    }
+
+h3 {
+    margin: 14px 0 6px;
+    font-size: 13px;
+    text-transform: uppercase;
+    color: #aaa
+}
+
+.row {
+    display: flex;
+    gap: 6px;
+    margin: 4px 0
+}
+
+    .row > * {
+        flex: 1;
+        min-width: 0
+    }
+
+.err {
+    color: #e88
+}
+
+/* Prompt + MCP */
+.ro {
+    background: #252525;
+    color: #999;
+    border: 1px dashed #444;
+    border-radius: 6px;
+    padding: 8px;
+    white-space: pre-wrap;
+    font-family: consolas,monospace;
+    font-size: 12px;
+    min-height: 24px
+}
+
+.srv {
+    border: 1px solid #333;
+    border-radius: 6px;
+    padding: 6px 8px;
+    margin: 6px 0;
+    font-size: 12px
+}
+
+/* MCP tool list */
+.tool-row {
+    padding-left: 14px
+}
+
+    .tool-row.off span {
+        opacity: .45;
+        text-decoration: line-through
+    }
+
+/* Messages typed while the agent works */
+.queued {
+    opacity: .6;
+    border: 1px dashed #5a7fa8
+}
+
+/* Context usage bar */
+.stats {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 16px;
+    padding: 4px 12px;
+    border-top: 1px solid #333;
+    font-size: 12px;
+    color: #999
+}
+
+    .stats b {
+        margin-left: auto;
+        color: #ddd
+    }
+
+        .stats b.err {
+            color: #e88
+        }
+
+/* Markdown + tool details */
+.m.text {
+    white-space: normal
+}
+
+    .m.text > :first-child {
+        margin-top: 0
+    }
+
+    .m.text > :last-child {
+        margin-bottom: 0
+    }
+
+    .m.text img {
+        max-width: 100%;
+        max-height: 100%;
+        background: #fff;
+        border-radius: 4px
+    }
+
+    .m.text pre, .m.text code {
+        background: #1e1e1e;
+        font-family: consolas,monospace;
+        font-size: 12px
+    }
+
+    .m.text pre {
+        padding: 8px;
+        overflow: auto
+    }
+
+    .m.text table {
+        border-collapse: collapse
+    }
+
+    .m.text td, .m.text th {
+        border: 1px solid #444;
+        padding: 3px 8px
+    }
+
+    .m.text a {
+        color: #7ab7ff
+    }
+
+details > summary {
+    cursor: pointer
+}
+
+details > pre {
+    margin: 6px 0 0;
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 300px;
+    overflow: auto
+}
+
+.m.tool img, .m.builtin img {
+    display: block;
+    max-width: 100%;
+    max-height: 100%;
+    margin-top: 8px;
+    background: #fff;
+    border-radius: 4px
+}

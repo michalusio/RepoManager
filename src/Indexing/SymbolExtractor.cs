@@ -3,7 +3,7 @@ using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 
-namespace RepoIndexer.Indexing;
+namespace RepoManager.Indexing;
 
 /// <param name="Name">Simple name, e.g. "Step3".</param>
 /// <param name="QualifiedName">Namespace + containing types + name, e.g. "Acme.Net.Pipeline.Step3".</param>

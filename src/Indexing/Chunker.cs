@@ -1,7 +1,7 @@
 using Microsoft.Extensions.Options;
-using RepoIndexer.Configuration;
+using RepoManager.Configuration;
 
-namespace RepoIndexer.Indexing;
+namespace RepoManager.Indexing;
 
 /// <param name="Symbol">Stored with the chunk and included in full-text search, e.g. "MyApp.Net.RetryPolicy.Execute".</param>
 /// <param name="Context">Embedding-only hint (never stored/returned): tells the model what the chunk belongs to.</param>

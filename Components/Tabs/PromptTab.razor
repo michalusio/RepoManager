@@ -1,0 +1,64 @@
+@implements IDisposable
+@inject AgentConfig Config
+
+<div class="page">
+    <h3>Working directory</h3>
+    <div class="row">
+        <input placeholder="e.g. C:\Users\you\source\repos\MyRepo" @bind="_dir" @bind:event="oninput" @onkeydown="OnDirKey" />
+        <button style="flex:0" @onclick="ApplyDirAsync">Set</button>
+    </div>
+    @if (_dirError is not null) { <div class="err">@_dirError</div> }
+    else if (Config.WorkingDirectory is not null) { <small>Active: @Config.WorkingDirectory</small> }
+
+    <h3>Effort</h3>
+    <select value="@Config.Effort" @onchange="OnEffortChanged">
+        @foreach (var e in Enum.GetValues<Effort>())
+        {
+            <option value="@e">@e</option>
+        }
+    </select>
+
+    <h3>System prompt</h3>
+    <textarea rows="12" value="@Config.SystemPrompt" @onchange="OnPromptChanged"></textarea>
+    <h3>Appended (read-only)</h3>
+    <div class="ro">@(Config.Appended.Length == 0 ? "(nothing appended)" : Config.Appended)</div>
+</div>
+
+@code {
+    private string _dir = "";
+    private string? _dirError;
+
+    protected override void OnInitialized()
+    {
+        Config.Changed += OnChanged;
+        _dir = Config.WorkingDirectory ?? string.Empty;
+    }
+
+    // Settings load asynchronously on first page load: pick up the saved directory once it arrives.
+    private void OnChanged() => _ = InvokeAsync(() =>
+    {
+        if (_dir.Length == 0) _dir = Config.WorkingDirectory ?? string.Empty;
+        StateHasChanged();
+    });
+
+    public void Dispose() => Config.Changed -= OnChanged;
+
+    private async Task ApplyDirAsync() => _dirError = await Config.SetWorkingDirectoryAsync(_dir);
+
+    private async Task OnDirKey(KeyboardEventArgs e)
+    {
+        if (e.Key == "Enter") await ApplyDirAsync();
+    }
+
+    private void OnEffortChanged(ChangeEventArgs e)
+    {
+        Config.Effort = Enum.Parse<Effort>(e.Value!.ToString()!);
+        Config.Save();
+    }
+
+    private void OnPromptChanged(ChangeEventArgs e)
+    {
+        Config.SystemPrompt = e.Value?.ToString() ?? string.Empty;
+        Config.Save();
+    }
+}

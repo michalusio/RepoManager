@@ -1,7 +1,7 @@
 using Npgsql;
 using NpgsqlTypes;
 
-namespace RepoIndexer.Search;
+namespace RepoManager.Search;
 
 public sealed record SymbolHit(
     string QualifiedName,

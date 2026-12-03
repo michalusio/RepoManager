@@ -1,202 +1,27 @@
 @page "/"
-@implements IDisposable
 @inject AgentConfig Config
-@inject IChatClient Client
-@inject IJSRuntime JS
 
-<PageTitle>RepoIndexer Agent</PageTitle>
-<style>
-    body{font:14px system-ui;margin:0;background:#1e1e1e;color:#ddd}
-    .app{display:flex;height:100vh}
-    .chat{flex:1;display:flex;flex-direction:column;min-width:0}
-    .side{width:380px;border-left:1px solid #333;overflow:auto;padding:12px;box-sizing:border-box}
-    #log{flex:1;overflow:auto;padding:12px}
-    .m{margin:8px 0;padding:8px 12px;border-radius:6px;white-space:pre-wrap;max-width:900px}
-    .user{background:#2b4a6f}.text{background:#2a2a2a}.thinking{background:#262626;color:#999;font-style:italic;border-left:3px solid #666}
-    .tool{background:#2a3a2a;font-family:consolas,monospace;font-size:12px}.error{background:#6f2b2b}
-    .bar{display:flex;gap:8px;padding:12px;border-top:1px solid #333}
-    textarea,input,select{background:#2a2a2a;color:#ddd;border:1px solid #444;border-radius:6px;padding:6px;font:inherit;box-sizing:border-box}
-    textarea{width:100%;resize:vertical}
-    .bar textarea{flex:1;resize:none}
-    button{padding:6px 14px;border:0;border-radius:6px;background:#3a7bd5;color:#fff;cursor:pointer}
-    button:disabled{opacity:.5}
-    h3{margin:14px 0 6px;font-size:13px;text-transform:uppercase;color:#aaa}
-    .ro{background:#252525;color:#999;border:1px dashed #444;border-radius:6px;padding:8px;white-space:pre-wrap;font-family:consolas,monospace;font-size:12px;min-height:24px}
-    .srv{border:1px solid #333;border-radius:6px;padding:6px 8px;margin:6px 0;font-size:12px}
-    .err{color:#e88}.row{display:flex;gap:6px;margin:4px 0}.row>*{flex:1;min-width:0}
-</style>
+<PageTitle>RepoManager Agent</PageTitle>
 
 <div class="app">
-    <div class="chat">
-        <div id="log">
-            @foreach (var m in _view)
-            {
-                <div class="m @m.Kind">@m.Text</div>
-            }
-        </div>
-        <div class="bar">
-            <textarea rows="2" @bind="_input" @bind:event="oninput" @onkeydown="OnKey" placeholder="Message (Enter to send, Shift+Enter for newline)"></textarea>
-            <button @onclick="SendAsync" disabled="@_busy">Send</button>
-        </div>
+    <div class="tabs">
+        @foreach (var t in new[] { "MCP", "Prompt", "Chat" })
+        {
+            var tab = t;
+            <button class="tab @(_tab == tab ? "active" : "")" @onclick="() => _tab = tab">@tab</button>
+        }
     </div>
 
-    <div class="side">
-        <h3>Working directory</h3>
-        <div class="row">
-            <input placeholder="e.g. C:\Users\you\source\repos\MyRepo" @bind="_dir" @bind:event="oninput" @onkeydown="OnDirKey" />
-            <button style="flex:0" @onclick="ApplyDirAsync">Set</button>
-        </div>
-        @if (_dirError is not null) { <div class="err">@_dirError</div> }
-        else if (Config.WorkingDirectory is not null) { <small>Active: @Config.WorkingDirectory</small> }
-
-        <h3>Effort</h3>
-        <select value="@Config.Effort" @onchange="e => { Config.Effort = Enum.Parse<Effort>(e.Value!.ToString()!); Config.Save(); }">
-            @foreach (var e in Enum.GetValues<Effort>())
-            {
-                <option value="@e">@e</option>
-            }
-        </select>
-
-        <h3>System prompt</h3>
-        <textarea rows="8" value="@Config.SystemPrompt" @onchange="OnPromptChanged"></textarea>
-        <h3>Appended by tools (read-only)</h3>
-        <div class="ro">@(Config.Appended.Length == 0 ? "(nothing appended)" : Config.Appended)</div>
-
-        <h3>MCP servers</h3>
-        @foreach (var c in Config.Connections)
-        {
-            <div class="srv">
-                <b>@c.Config.Name</b> <small>(@c.Config.Transport: @c.Config.Target @c.Config.Arguments)</small>
-                @if (c.Error is not null) { <div class="err">@c.Error</div> }
-                else { <div>@c.Tools.Count tools: @string.Join(", ", c.Tools.Select(t => t.Name))</div> }
-                <button @onclick="() => Config.RemoveServerAsync(c)">Remove</button>
-            </div>
-        }
-        <div class="row">
-            <input placeholder="Name" @bind="_newName" />
-            <select @bind="_newTransport"><option>Http</option><option>Stdio</option></select>
-        </div>
-        <div class="row"><input placeholder="@(_newTransport == "Http" ? "URL, e.g. http://127.0.0.1:5199/mcp" : "Command, e.g. npx")" @bind="_newTarget" /></div>
-        @if (_newTransport == "Stdio")
-        {
-            <div class="row"><input placeholder="Arguments" @bind="_newArgs" /></div>
-        }
-        <button @onclick="AddServerAsync" disabled="@(_adding || string.IsNullOrWhiteSpace(_newTarget))">@(_adding ? "Connecting..." : "Add MCP server")</button>
-    </div>
+    @* All tabs stay mounted (just hidden) so chat history, scroll position and half-typed input survive tab switches. *@
+    <div class="pane @Hidden("MCP")"><McpTab /></div>
+    <div class="pane @Hidden("Prompt")"><PromptTab /></div>
+    <div class="pane @Hidden("Chat")"><ChatTab /></div>
 </div>
 
 @code {
-    private sealed record Item(string Kind, string Text)
-    {
-        public string Text { get; set; } = Text;
-    }
+    private string _tab = "Chat";
 
-    private readonly List<Item> _view = [];
-    private readonly List<ChatMessage> _history = [];
-    private string _input = "";
-    private bool _busy, _adding;
-    private string _newName = "", _newTransport = "Http", _newTarget = "", _newArgs = "";
+    private string Hidden(string tab) => _tab == tab ? "" : "hidden";
 
-    protected override async Task OnInitializedAsync()
-    {
-        Config.Changed += OnChanged;
-        await Config.EnsureLoadedAsync();
-        _dir = Config.WorkingDirectory ?? string.Empty;
-    }
-
-    private string _dir = "";
-    private string? _dirError;
-
-    private async Task ApplyDirAsync() => _dirError = await Config.SetWorkingDirectoryAsync(_dir);
-
-    private async Task OnDirKey(KeyboardEventArgs e)
-    {
-        if (e.Key == "Enter") await ApplyDirAsync();
-    }
-
-    private void OnPromptChanged(ChangeEventArgs e)
-    {
-        Config.SystemPrompt = e.Value?.ToString() ?? string.Empty;
-        Config.Save();
-    }
-
-    private void OnChanged() => _ = InvokeAsync(StateHasChanged);
-    public void Dispose() => Config.Changed -= OnChanged;
-
-    private async Task OnKey(KeyboardEventArgs e)
-    {
-        if (e.Key == "Enter" && !e.ShiftKey) await SendAsync();
-    }
-
-    private async Task AddServerAsync()
-    {
-        _adding = true;
-        try
-        {
-            var name = string.IsNullOrWhiteSpace(_newName) ? _newTarget : _newName.Trim();
-            await Config.AddServerAsync(new McpServerConfig { Name = name, Transport = _newTransport, Target = _newTarget.Trim(), Arguments = _newArgs });
-            _newName = _newTarget = _newArgs = "";
-        }
-        finally { _adding = false; }
-    }
-
-    private async Task SendAsync()
-    {
-        var text = _input.Trim();
-        if (_busy || text.Length == 0) return;
-        _input = "";
-        _busy = true;
-        _view.Add(new("user", text));
-        _history.Add(new ChatMessage(ChatRole.User, text));
-
-        var messages = new List<ChatMessage>();
-        if (Config.FullSystemPrompt is { Length: > 0 } sys) messages.Add(new ChatMessage(ChatRole.System, sys));
-        messages.AddRange(_history);
-
-        var options = new ChatOptions { Tools = Config.Tools };
-        if (Config.Effort != Effort.Default)
-            options.Reasoning = new ReasoningOptions { Effort = (ReasoningEffort)(Config.Effort - 1), Output = ReasoningOutput.Summary };
-
-        var updates = new List<ChatResponseUpdate>();
-        string? curKind = null;
-        Item? cur = null;
-        try
-        {
-            await foreach (var u in Client.GetStreamingResponseAsync(messages, options))
-            {
-                updates.Add(u);
-                foreach (var c in u.Contents)
-                {
-                    switch (c)
-                    {
-                        case TextReasoningContent r when !string.IsNullOrEmpty(r.Text): Append("thinking", r.Text); break;
-                        case TextContent t when !string.IsNullOrEmpty(t.Text): Append("text", t.Text); break;
-                        case FunctionCallContent f:
-                            curKind = null;
-                            _view.Add(new("tool", $"▶ {f.Name}({System.Text.Json.JsonSerializer.Serialize(f.Arguments)})"));
-                            break;
-                        case FunctionResultContent f:
-                            curKind = null;
-                            _view.Add(new("tool", $"◀ {f.Result}"));
-                            break;
-                    }
-                }
-                StateHasChanged();
-                await JS.InvokeVoidAsync("eval", "var l=document.getElementById('log');l.scrollTop=l.scrollHeight");
-            }
-            _history.AddMessages(updates.ToChatResponse());
-        }
-        catch (Exception ex)
-        {
-            _view.Add(new("error", ex.Message));
-            _history.RemoveAt(_history.Count - 1); // drop the failed user turn so a retry doesn't duplicate it
-        }
-        _busy = false;
-
-        void Append(string kind, string s)
-        {
-            if (curKind != kind) { cur = new Item(kind, ""); _view.Add(cur); curKind = kind; }
-            cur!.Text += s;
-        }
-    }
+    protected override Task OnInitializedAsync() => Config.EnsureLoadedAsync();
 }

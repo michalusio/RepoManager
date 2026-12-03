@@ -1,8 +1,8 @@
 using System.Text.RegularExpressions;
 using Microsoft.Extensions.Options;
-using RepoIndexer.Configuration;
+using RepoManager.Configuration;
 
-namespace RepoIndexer.Indexing;
+namespace RepoManager.Indexing;
 
 /// <summary>
 /// Splits Markdown by its heading structure:

@@ -1,8 +1,8 @@
 using Microsoft.Extensions.Options;
 using Npgsql;
-using RepoIndexer.Configuration;
+using RepoManager.Configuration;
 
-namespace RepoIndexer.Storage;
+namespace RepoManager.Storage;
 
 /// <summary>
 /// Applies db/schema.sql (idempotent). Good enough for a skeleton; switch to real migrations
@@ -37,7 +37,7 @@ public sealed class SchemaInitializer(NpgsqlDataSource dataSource, IOptions<Inde
 
     private async Task ApplySchemaAsync(CancellationToken ct)
     {
-        await using var stream = typeof(SchemaInitializer).Assembly.GetManifestResourceStream("RepoIndexer.schema.sql")
+        await using var stream = typeof(SchemaInitializer).Assembly.GetManifestResourceStream("RepoManager.schema.sql")
             ?? throw new InvalidOperationException("Embedded schema.sql not found.");
         using var reader = new StreamReader(stream);
         var sql = (await reader.ReadToEndAsync(ct))

@@ -1,7 +1,7 @@
 using ModelContextProtocol;
-using RepoIndexer.Indexing;
+using RepoManager.Indexing;
 
-namespace RepoIndexer.Mcp;
+namespace RepoManager.Mcp;
 
 /// <summary>
 /// Which worktree an MCP client is working in. Declared by the client in the MCP URL, once per worktree:

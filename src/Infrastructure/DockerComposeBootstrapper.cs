@@ -4,9 +4,9 @@ using System.Net;
 using System.Net.Sockets;
 using Microsoft.Extensions.Options;
 using Npgsql;
-using RepoIndexer.Configuration;
+using RepoManager.Configuration;
 
-namespace RepoIndexer.Infrastructure;
+namespace RepoManager.Infrastructure;
 
 /// <summary>
 /// Makes "just run the project" work: before anything touches the database, make sure Postgres (and Ollama, if it

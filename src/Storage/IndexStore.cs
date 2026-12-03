@@ -1,10 +1,10 @@
 using Npgsql;
 using NpgsqlTypes;
 using Pgvector;
-using RepoIndexer.Git;
-using RepoIndexer.Indexing;
+using RepoManager.Git;
+using RepoManager.Indexing;
 
-namespace RepoIndexer.Storage;
+namespace RepoManager.Storage;
 
 public sealed record BlobRecord(string Sha, string? Language, long ByteSize, int LineCount, string? SkippedReason);
 

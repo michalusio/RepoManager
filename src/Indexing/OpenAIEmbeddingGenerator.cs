@@ -2,9 +2,9 @@ using System.ClientModel;
 using Microsoft.Extensions.AI;
 using OpenAI;
 using OpenAI.Embeddings;
-using RepoIndexer.Configuration;
+using RepoManager.Configuration;
 
-namespace RepoIndexer.Indexing;
+namespace RepoManager.Indexing;
 
 /// <summary>
 /// Embeddings through the official OpenAI .NET SDK (<see cref="EmbeddingClient"/>), pointed at any OpenAI-compatible

@@ -1,8 +1,8 @@
 using Microsoft.Extensions.Options;
-using RepoIndexer.Configuration;
-using RepoIndexer.Git;
+using RepoManager.Configuration;
+using RepoManager.Git;
 
-namespace RepoIndexer.Indexing;
+namespace RepoManager.Indexing;
 
 /// <param name="UpToDate">True when the index reflects the working tree as of the call.</param>
 /// <param name="Warning">Human/agent-readable explanation when <paramref name="UpToDate"/> is false.</param>

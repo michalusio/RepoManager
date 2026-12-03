@@ -1,4 +1,4 @@
-# RepoIndexer
+# RepoManager
 
 Watches local git repositories (all worktrees), keeps a hybrid vector + full-text index of their working-tree
 content in Postgres/pgvector, and exposes it to LLM agents as an MCP server.
@@ -12,7 +12,7 @@ Prerequisite: Docker (for Postgres and, optionally, Ollama). Then:
 dotnet run
 ```
 
-That's all. On startup RepoIndexer, in order:
+That's all. On startup RepoManager, in order:
 
 1. **Starts what's missing** (`Infrastructure:AutoStartDockerCompose`, on by default): runs
    `docker compose up -d --wait` for Postgres, and for Ollama when it is the embedding provider, but only for
@@ -26,7 +26,7 @@ That's all. On startup RepoIndexer, in order:
 
 If Postgres can't be reached the app stops with a clear message instead of a stack trace. Set
 `Infrastructure:AutoStartDockerCompose=false` where there is no Docker (the Dockerfile already does).
-In Visual Studio pick the **RepoIndexer** launch profile, not "Container (Dockerfile)": the file watcher
+In Visual Studio pick the **RepoManager** launch profile, not "Container (Dockerfile)": the file watcher
 must run on the host.
 
 `Indexer:Embedding:Provider = "Hashing"` runs fully offline (deterministic, *not* semantic): no model server
@@ -147,7 +147,7 @@ FileSystemWatcher (each worktree + shared .git dir)
                                                ├─ diff vs worktree_files     (what changed?)
                                                ├─ chunk + embed only blobs never seen before
                                                └─ Postgres: blobs / chunks(vector, tsvector) / worktree_files
-MCP (/mcp?worktree=...): list_worktrees · search_code (vector + FTS, RRF) · find_symbol · read_file · index_status
+MCP (/mcp?worktree=...): list_worktrees · search_code (vector + FTS, RRF) · find_symbol · index_status
 ```
 
 ### What is not indexed
@@ -156,8 +156,8 @@ MCP (/mcp?worktree=...): list_worktrees · search_code (vector + FTS, RRF) · fi
 |---|---|
 | Binary assets: `*.png *.jpg *.jpeg *.fbx *.blend *.dds *.ttf *.otf` (`Indexer:BinaryPatterns`) | dropped from the snapshot: not hashed, not read, no database row. (An explicit list because content sniffing can't catch text formats such as ASCII FBX.) |
 | Files managed by **Git LFS** (`filter=lfs` in any `.gitattributes`, incl. nested ones and `info/attributes`) (`Indexer:SkipGitLfs`) | asked from git itself (`git check-attr`), then dropped from the snapshot like the assets above |
-| LFS *pointer* files without a tracking rule (safety net) | detected by content; listed with reason `lfs`, not embedded, refused by `read_file` |
-| Secrets (`.env`, `*.pem`, `*.key`, ...) (`Indexer:SensitivePatterns`) | listed, never embedded, refused by `read_file` |
+| LFS *pointer* files without a tracking rule (safety net) | detected by content; listed with reason `lfs`, not embedded |
+| Secrets (`.env`, `*.pem`, `*.key`, ...) (`Indexer:SensitivePatterns`) | listed, never embedded |
 | Lock files, minified/generated code (`Indexer:ExcludePatterns`), files over `MaxFileBytes`, real binaries | listed, not embedded |
 
 Values you put in `appsettings.json` for these lists are **added to** the built-in defaults, not substituted for them.

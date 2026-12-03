@@ -1,11 +1,11 @@
 using System.Text;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Options;
-using RepoIndexer.Configuration;
-using RepoIndexer.Git;
-using RepoIndexer.Storage;
+using RepoManager.Configuration;
+using RepoManager.Git;
+using RepoManager.Storage;
 
-namespace RepoIndexer.Indexing;
+namespace RepoManager.Indexing;
 
 /// <summary>
 /// Single consumer of <see cref="IndexQueue"/>. For each request it diffs the worktree's current
@@ -18,6 +18,7 @@ public sealed class IndexingWorker(
     WorktreeDiscovery discovery,
     WorkingTreeSnapshotter snapshotter,
     FileClassifier classifier,
+    GitCli git,
     IChunker chunker,
     SymbolExtractor symbolExtractor,
     IEmbeddingGenerator<string, Embedding<float>> embedder,
@@ -188,9 +189,27 @@ public sealed class IndexingWorker(
 
         if (!info.Exists)
         {
-            // Index-only entry (e.g. sparse checkout / skip-worktree). TODO: read via `git cat-file --batch`.
-            await store.InsertBlobAsync(new BlobRecord(sha, language, 0, 0, "missing"), [], [], ct);
-            return null;
+            // Index-only entry (sparse checkout / skip-worktree): the blob exists in git even though the file
+            // is not on disk. Read it from the object database so it is still searchable; if that fails too
+            // (object missing), store it as missing like before.
+            byte[]? blobBytes = null;
+            try { blobBytes = await ReadBlobAsync(worktreeRoot, sha, ct); }
+            catch (GitException ex) { logger.LogDebug(ex, "Could not read blob {Sha} of {Path} from the object database", sha, path); }
+
+            if (blobBytes is null)
+            {
+                await store.InsertBlobAsync(new BlobRecord(sha, language, 0, 0, "missing"), [], [], ct);
+                return null;
+            }
+
+            var skip2 = classifier.ClassifyPath(path, blobBytes.Length);
+            if (skip2 != SkipReason.None)
+            {
+                await store.InsertBlobAsync(new BlobRecord(sha, language, blobBytes.Length, 0, skip2.ToString().ToLowerInvariant()), [], [], ct);
+                return null;
+            }
+
+            return await PrepareBytesAsync(path, sha, language, blobBytes, ct);
         }
 
         var skip = classifier.ClassifyPath(path, info.Length);
@@ -204,6 +223,13 @@ public sealed class IndexingWorker(
         // if the file changed in between, the next debounced event re-indexes it under its new SHA.
         // TODO: verify by re-hashing the bytes we read (needs the same clean filters git applies).
         var bytes = await File.ReadAllBytesAsync(fullPath, ct);
+
+        return await PrepareBytesAsync(path, sha, language, bytes, ct);
+    }
+
+    /// <summary>Classifies, chunks and prepares a blob's raw bytes (read from disk or the git object database).</summary>
+    private async Task<PreparedBlob?> PrepareBytesAsync(string path, string sha, string? language, byte[] bytes, CancellationToken ct)
+    {
         if (FileClassifier.LooksBinary(bytes))
         {
             await store.InsertBlobAsync(new BlobRecord(sha, language, bytes.Length, 0, "binary"), [], [], ct);
@@ -226,6 +252,17 @@ public sealed class IndexingWorker(
 
         var lineCount = text.Count(c => c == '\n') + 1;
         return new PreparedBlob(sha, language, bytes.Length, lineCount, chunks, inputs, symbolExtractor.Extract(text, language));
+    }
+
+    /// <summary>
+    /// Reads one blob straight out of the git object database with <c>cat-file</c>. Used for index-only
+    /// entries (sparse checkout, skip-worktree) whose file is not in the working tree. Content arrives as
+    /// stored (clean filters already applied), so it matches what other worktrees would hash.
+    /// </summary>
+    private async Task<byte[]?> ReadBlobAsync(string worktreePath, string sha, CancellationToken ct)
+    {
+        var output = await git.RunAsync(worktreePath, ct, "cat-file", "blob", sha);
+        return Encoding.UTF8.GetBytes(output);
     }
 
     /// <summary>Embeds every pending file's chunks together (in requests of at most BatchSize), then stores the files.</summary>

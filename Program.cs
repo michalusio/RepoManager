@@ -3,17 +3,21 @@ using Microsoft.Extensions.Options;
 using Npgsql;
 using OllamaSharp;
 using Pgvector.Npgsql;
-using RepoIndexer.Agent;
-using RepoIndexer.Configuration;
-using RepoIndexer.Git;
-using RepoIndexer.Infrastructure;
-using RepoIndexer.Indexing;
-using RepoIndexer.Mcp;
-using RepoIndexer.Search;
-using RepoIndexer.Storage;
-using RepoIndexer.Watching;
+using RepoManager.Agent;
+using RepoManager.Configuration;
+using RepoManager.Git;
+using RepoManager.Infrastructure;
+using RepoManager.Indexing;
+using RepoManager.Mcp;
+using RepoManager.Search;
+using RepoManager.Storage;
+using RepoManager.Watching;
 
 var builder = WebApplication.CreateBuilder(args);
+// User secrets are only added automatically in Development; this tool runs as Production by default.
+// Added last, so secrets override appsettings.json (and, unlike in Development, also env vars and the command line).
+builder.Configuration.AddUserSecrets<Program>(optional: true, reloadOnChange: false);
+builder.WebHost.UseStaticWebAssets(); // framework files (blazor.web.js) also outside the Development environment
 
 builder.Services.Configure<IndexerOptions>(builder.Configuration.GetSection("Indexer"));
 builder.Services.Configure<InfrastructureOptions>(builder.Configuration.GetSection("Infrastructure"));
@@ -49,7 +53,8 @@ builder.Services.AddSingleton<IEmbeddingGenerator<string, Embedding<float>>>(sp 
 // --- Agent chat ----------------------------------------------------------------------------------------
 builder.Services.AddRazorComponents().AddInteractiveServerComponents();
 builder.Services.AddSingleton<AgentConfig>();
-builder.Services.AddSingleton<IChatClient>(sp => ChatClientFactory.Create(sp.GetRequiredService<IOptions<IndexerOptions>>().Value.Chat));
+builder.Services.AddSingleton<TokenCounter>();
+builder.Services.AddSingleton<IChatClient>(sp => ChatClientFactory.Create(sp.GetRequiredService<IOptions<IndexerOptions>>().Value.Chat, sp.GetRequiredService<ILoggerFactory>()));
 
 // --- Git + indexing pipeline ---------------------------------------------------------------------------
 builder.Services.AddSingleton<GitCli>();
@@ -81,7 +86,7 @@ builder.Services
         options.ServerInstructions = """
         Provides utilities for searching through code with semantic search and symbol search.
         You can ask questions about the codebase, and it will find relevant code snippets or symbols that match your query.
-        Prefer using it over grep/awk/sed for code questions.
+        Prefer using it over grep/glob/awk/sed for code questions.
         """;
     })
     .WithHttpTransport()
@@ -97,8 +102,9 @@ await app.Services.GetRequiredService<SchemaInitializer>().EnsureAsync(stopping)
 await app.Services.GetRequiredService<RepositoryCatalog>().LoadAsync(stopping);
 
 app.UseStaticFiles();
+app.MapStaticAssets();
 app.UseAntiforgery();
-app.MapRazorComponents<RepoIndexer.Components.App>().AddInteractiveServerRenderMode();
+app.MapRazorComponents<RepoManager.Components.App>().AddInteractiveServerRenderMode();
 app.MapMcp("/mcp");
 app.MapGet("/health", () => Results.Ok(new { status = "ok" }));
 

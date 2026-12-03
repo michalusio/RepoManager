@@ -2,9 +2,9 @@ using System.Diagnostics;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Options;
 using OllamaSharp;
-using RepoIndexer.Configuration;
+using RepoManager.Configuration;
 
-namespace RepoIndexer.Infrastructure;
+namespace RepoManager.Infrastructure;
 
 /// <summary>
 /// Makes sure the embedding model is usable before indexing starts:

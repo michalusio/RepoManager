@@ -1,4 +1,4 @@
-namespace RepoIndexer.Git;
+namespace RepoManager.Git;
 
 public static class PathUtil
 {

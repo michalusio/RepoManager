@@ -1,0 +1,76 @@
+@implements IDisposable
+@inject AgentConfig Config
+
+<div class="page">
+    <h3>Built-in tools</h3>
+    <div class="srv">
+        @foreach (var n in BuiltInTools.Names)
+        {
+            <div class="row tool-row @(Config.BuiltInMode(n) == ToolMode.Disabled ? "off" : "")">
+                <span>@n</span>
+                <ModeSelect Value="Config.BuiltInMode(n)" ValueChanged="m => Config.SetBuiltInMode(n, m)" />
+            </div>
+        }
+    </div>
+    <h3>MCP servers</h3>
+    @foreach (var c in Config.Connections)
+    {
+        <div class="srv">
+            <div class="row">
+                <span><b>@c.Config.Name</b> <small>(@c.Config.Transport: @c.Config.Target @c.Config.Arguments)</small></span>
+                <button style="flex:0" @onclick="() => Config.ReconnectAsync(c)">@(c.Error is null ? "Reconnect" : "Retry")</button>
+                <button style="flex:0" @onclick="() => Config.RemoveServerAsync(c)">Remove</button>
+                <ModeSelect Value="c.Config.Mode" ValueChanged="m => Config.SetServerMode(c, m)" />
+            </div>
+            @if (c.Error is not null) { <div class="err">@c.Error</div> }
+            else
+            {
+                @foreach (var t in c.Tools)
+                {
+                    <div class="row tool-row @(AgentConfig.EffectiveMode(c, t) == ToolMode.Disabled ? "off" : "")">
+                        <span title="@t.Description">@t.Name</span>
+                        <input type="number" min="0" style="flex:0 0 90px" title="Idle timeout in seconds (0 = none). A tool that sends progress notifications is not cut off while it keeps reporting."
+                               placeholder="@Config.IdleTimeoutSeconds(c, t.Name)s" value="@(c.Config.ToolTimeouts.TryGetValue(t.Name, out var to) ? to : null)"
+                               @onchange="e => Config.SetToolTimeout(c, t.Name, int.TryParse(e.Value?.ToString(), out var n) ? n : null)" />
+                        <ModeSelect Value="AgentConfig.OwnMode(c, t)" ValueChanged="m => Config.SetToolMode(c, t.Name, m)" />
+                    </div>
+                }
+            }
+        </div>
+    }
+    <div class="row">
+        <input placeholder="Name" @bind="_newName" />
+        <select @bind="_newTransport"><option>Http</option><option>Stdio</option></select>
+        <input placeholder="@(_newTransport == "Http" ? "URL, e.g. http://127.0.0.1:5199/mcp" : "Command, e.g. npx")" @bind="_newTarget" />
+    </div>
+    @if (_newTransport == "Stdio")
+    {
+        <div class="row"><input placeholder="Arguments" @bind="_newArgs" /></div>
+    }
+    else
+    {
+        <div class="row"><input type="password" autocomplete="off" placeholder="Authorization header (optional), e.g. Bearer abc123" @bind="_newAuth" /></div>
+    }
+    <button @onclick="AddServerAsync" disabled="@(_adding || string.IsNullOrWhiteSpace(_newTarget))">@(_adding ? "Connecting..." : "Add MCP server")</button>
+</div>
+
+@code {
+    private bool _adding;
+    private string _newName = "", _newTransport = "Http", _newTarget = "", _newArgs = "", _newAuth = "";
+
+    protected override void OnInitialized() => Config.Changed += OnChanged;
+    private void OnChanged() => _ = InvokeAsync(StateHasChanged);
+    public void Dispose() => Config.Changed -= OnChanged;
+
+    private async Task AddServerAsync()
+    {
+        _adding = true;
+        try
+        {
+            var name = string.IsNullOrWhiteSpace(_newName) ? _newTarget : _newName.Trim();
+            await Config.AddServerAsync(new McpServerConfig { Name = name, Transport = _newTransport, Target = _newTarget.Trim(), Arguments = _newArgs, Authorization = _newAuth });
+            _newName = _newTarget = _newArgs = _newAuth = "";
+        }
+        finally { _adding = false; }
+    }
+}

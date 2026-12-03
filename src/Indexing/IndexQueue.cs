@@ -1,4 +1,4 @@
-namespace RepoIndexer.Indexing;
+namespace RepoManager.Indexing;
 
 /// <summary>
 /// <c>WorktreePath == null</c> means "reconcile the whole repository": re-discover worktrees, then schedule a
@@ -99,7 +99,8 @@ public sealed class IndexQueue
     {
         while (true)
         {
-            await _signal.WaitAsync(ct);
+            try { await _signal.WaitAsync(ct); }
+            catch (OperationCanceledException) { yield break; } // shutdown: end the stream quietly
             WorkItem item;
             lock (_gate) item = _urgent.Count > 0 ? _urgent.Dequeue() : _normal.Dequeue();
             yield return item;

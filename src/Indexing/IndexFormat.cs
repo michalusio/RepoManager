@@ -1,4 +1,4 @@
-namespace RepoIndexer.Indexing;
+namespace RepoManager.Indexing;
 
 /// <summary>
 /// Bump <see cref="Version"/> whenever chunking or symbol extraction changes in a way that should apply to files

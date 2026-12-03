@@ -1,7 +1,7 @@
 using System.Diagnostics;
 using System.Text;
 
-namespace RepoIndexer.Git;
+namespace RepoManager.Git;
 
 /// <summary>
 /// Thin wrapper over the git executable. Shelling out keeps behaviour identical to the user's git

@@ -1,9 +1,9 @@
 using Microsoft.Extensions.Options;
-using RepoIndexer.Configuration;
-using RepoIndexer.Git;
-using RepoIndexer.Storage;
+using RepoManager.Configuration;
+using RepoManager.Git;
+using RepoManager.Storage;
 
-namespace RepoIndexer.Indexing;
+namespace RepoManager.Indexing;
 
 /// <summary>An agent asked for a repository we are not allowed to register on its own.</summary>
 public sealed class WorktreeRegistrationException(string message) : Exception(message);

@@ -1,7 +1,7 @@
 using System.Collections.Concurrent;
-using RepoIndexer.Git;
+using RepoManager.Git;
 
-namespace RepoIndexer.Indexing;
+namespace RepoManager.Indexing;
 
 public sealed record TrackedWorktree(int Id, string RepoPath, string CommonDir, WorktreeInfo Info);
 

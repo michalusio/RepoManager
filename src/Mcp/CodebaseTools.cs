@@ -2,12 +2,12 @@ using System.ComponentModel;
 using System.Text;
 using ModelContextProtocol;
 using ModelContextProtocol.Server;
-using RepoIndexer.Git;
-using RepoIndexer.Indexing;
-using RepoIndexer.Search;
-using RepoIndexer.Storage;
+using RepoManager.Git;
+using RepoManager.Indexing;
+using RepoManager.Search;
+using RepoManager.Storage;
 
-namespace RepoIndexer.Mcp;
+namespace RepoManager.Mcp;
 
 public sealed record SearchResponse(bool IndexUpToDate, string? Warning, string? Worktree, IReadOnlyList<SearchHit> Hits);
 

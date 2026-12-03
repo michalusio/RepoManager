@@ -1,9 +1,9 @@
 using Microsoft.Extensions.AI;
 using OllamaSharp;
 using OllamaSharp.Models;
-using RepoIndexer.Configuration;
+using RepoManager.Configuration;
 
-namespace RepoIndexer.Indexing;
+namespace RepoManager.Indexing;
 
 /// <summary>
 /// Embeddings through Ollama's batch endpoint (<c>POST /api/embed</c>, many inputs per request), with what the

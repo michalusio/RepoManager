@@ -1,0 +1,13 @@
+<select style="flex:0" value="@Value" @onchange="OnChange">
+    @foreach (var m in Enum.GetValues<ToolMode>())
+    {
+        <option value="@m">@m</option>
+    }
+</select>
+
+@code {
+    [Parameter] public ToolMode Value { get; set; }
+    [Parameter] public EventCallback<ToolMode> ValueChanged { get; set; }
+
+    private Task OnChange(ChangeEventArgs e) => ValueChanged.InvokeAsync(Enum.Parse<ToolMode>(e.Value!.ToString()!));
+}

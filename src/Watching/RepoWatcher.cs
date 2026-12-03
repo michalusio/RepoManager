@@ -1,9 +1,9 @@
 using Microsoft.Extensions.Options;
-using RepoIndexer.Configuration;
-using RepoIndexer.Git;
-using RepoIndexer.Indexing;
+using RepoManager.Configuration;
+using RepoManager.Git;
+using RepoManager.Indexing;
 
-namespace RepoIndexer.Watching;
+namespace RepoManager.Watching;
 
 /// <summary>
 /// Turns file-system events into debounced <see cref="IndexRequest"/>s. Events are only *hints*: the indexer
@@ -64,7 +64,14 @@ public sealed class RepoWatcher(
         var rel = PathUtil.ToRepoRelative(e.FullPath, wt.Info.Path);
         if (rel == ".git" || rel.StartsWith(".git/", StringComparison.Ordinal) || rel.Contains("/.git/", StringComparison.Ordinal)) return;
 
-        // TODO: cheap pre-filter for ignored dirs (bin/obj/node_modules) to avoid needless `git ls-files` runs.
+        // Cheap pre-filter for build/dependency output dirs (normally gitignored, but watchers fire on every
+        // file in them, and each hint costs a `git ls-files` scan). Just a hint filter: the periodic reconcile
+        // and the per-query sync still cover anything that would genuinely change the index.
+        foreach (var seg in rel.Split('/'))
+            if (seg.Equals("bin", StringComparison.OrdinalIgnoreCase) || seg.Equals("obj", StringComparison.OrdinalIgnoreCase)
+                || seg.Equals("node_modules", StringComparison.OrdinalIgnoreCase) || seg.Equals(".vs", StringComparison.OrdinalIgnoreCase))
+                return;
+
         queue.Enqueue(new IndexRequest(wt.RepoPath, wt.Info.Path), Debounce);
     }
 

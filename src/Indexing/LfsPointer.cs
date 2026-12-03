@@ -1,4 +1,4 @@
-namespace RepoIndexer.Indexing;
+namespace RepoManager.Indexing;
 
 /// <summary>
 /// Safety net for LFS files the attribute check didn't catch (attributes edited after the fact, files committed as

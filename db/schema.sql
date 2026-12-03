@@ -1,4 +1,4 @@
--- RepoIndexer schema. Idempotent; executed on startup by SchemaInitializer.
+-- RepoManager schema. Idempotent; executed on startup by SchemaInitializer.
 -- {{EMBEDDING_DIMENSIONS}} is substituted from configuration (Indexer:Embedding:Dimensions).
 --
 -- Core idea: content is addressed by git blob SHA. Worktrees of the same repo share most files, so a blob
@@ -51,12 +51,29 @@ CREATE TABLE IF NOT EXISTS chunks (
     embedding   vector({{EMBEDDING_DIMENSIONS}}) NOT NULL,
     -- symbol is searchable too: a query for "RetryPolicy" also finds members whose text never repeats the type name.
     tsv         tsvector GENERATED ALWAYS AS (to_tsvector('simple', coalesce(symbol, '') || ' ' || content)) STORED,
+    -- 'simple' doesn't split camelCase/snake_case identifiers, so "Step3" or "connection_retry" would not match.
+    -- Split them in SQL: insert a space between lower/upper transitions and at '_' and '.', with the whole
+    -- identifier kept as one token too (so an exact "Step3" still hits after prefixing).
+    ident_tsv   tsvector GENERATED ALWAYS AS (
+                    to_tsvector('simple',
+                        regexp_replace(regexp_replace(coalesce(symbol, '') || ' ' || content,
+                            '([a-z0-9])([A-Z])', '\1 \2', 'g'),
+                            '[_.]', ' ', 'g'))) STORED,
     UNIQUE (blob_sha, ordinal)
 );
 
+-- CREATE TABLE IF NOT EXISTS leaves an existing chunks table untouched; older databases need the column added.
+-- ADD COLUMN IF NOT EXISTS computes it for existing rows on the spot (Postgres rewrites the table), and the
+-- GIN index is created after by the CREATE INDEX below.
+ALTER TABLE chunks ADD COLUMN IF NOT EXISTS ident_tsv tsvector GENERATED ALWAYS AS (
+    to_tsvector('simple',
+        regexp_replace(regexp_replace(coalesce(symbol, '') || ' ' || content,
+            '([a-z0-9])([A-Z])', '\1 \2', 'g'),
+            '[_.]', ' ', 'g'))) STORED;
+
 CREATE INDEX IF NOT EXISTS chunks_embedding_hnsw ON chunks USING hnsw (embedding vector_cosine_ops);
 CREATE INDEX IF NOT EXISTS chunks_tsv_gin        ON chunks USING gin (tsv);
-CREATE INDEX IF NOT EXISTS chunks_blob_sha       ON chunks (blob_sha);
+CREATE INDEX IF NOT EXISTS chunks_idents_gin    ON chunks USING gin (ident_tsv);CREATE INDEX IF NOT EXISTS chunks_blob_sha       ON chunks (blob_sha);
 
 -- One row per declaration (C# today), independent of chunking. Powers find_symbol.
 CREATE TABLE IF NOT EXISTS symbols (

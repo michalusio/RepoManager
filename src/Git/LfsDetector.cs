@@ -1,8 +1,8 @@
 using System.Collections.Concurrent;
 using Microsoft.Extensions.Options;
-using RepoIndexer.Configuration;
+using RepoManager.Configuration;
 
-namespace RepoIndexer.Git;
+namespace RepoManager.Git;
 
 /// <summary>
 /// Finds the files git considers managed by Git LFS (<c>filter=lfs</c> attribute), so the indexer can leave them

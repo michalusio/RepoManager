@@ -3,7 +3,7 @@ using Npgsql;
 using NpgsqlTypes;
 using Pgvector;
 
-namespace RepoIndexer.Search;
+namespace RepoManager.Search;
 
 public sealed record SearchHit(
     double Score,
@@ -34,7 +34,6 @@ public sealed class SearchService(NpgsqlDataSource db, IEmbeddingGenerator<strin
 
         // NOTE: the WHERE filter on the vector arm is applied after the HNSW scan. With many worktrees/repos,
         // enable pgvector iterative scans (SET hnsw.iterative_scan = relaxed_order) or partition by repository.
-        // TODO: FTS with the 'simple' config doesn't split camelCase/snake_case; add an identifier-split column.
         await using var cmd = db.CreateCommand($"""
             WITH scope AS (
                 SELECT wf.blob_sha, wt.path AS worktree, wf.path
@@ -54,7 +53,7 @@ public sealed class SearchService(NpgsqlDataSource db, IEmbeddingGenerator<strin
             fts AS (
                 SELECT c.id, row_number() OVER (ORDER BY ts_rank_cd(c.tsv, q) DESC) AS rank
                 FROM chunks c, websearch_to_tsquery('simple', @query) q
-                WHERE c.tsv @@ q AND c.blob_sha IN (SELECT blob_sha FROM scope_blobs)
+                WHERE (c.tsv @@ q OR c.ident_tsv @@ q) AND c.blob_sha IN (SELECT blob_sha FROM scope_blobs)
                 ORDER BY ts_rank_cd(c.tsv, q) DESC
                 LIMIT {CandidatesPerArm}
             ),

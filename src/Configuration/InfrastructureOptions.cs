@@ -1,4 +1,4 @@
-namespace RepoIndexer.Configuration;
+namespace RepoManager.Configuration;
 
 /// <summary>Dev-time conveniences: bring up the backing services and the embedding model on startup.</summary>
 public sealed class InfrastructureOptions

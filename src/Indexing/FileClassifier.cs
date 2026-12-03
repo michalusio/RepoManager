@@ -1,8 +1,8 @@
 using System.IO.Enumeration;
 using Microsoft.Extensions.Options;
-using RepoIndexer.Configuration;
+using RepoManager.Configuration;
 
-namespace RepoIndexer.Indexing;
+namespace RepoManager.Indexing;
 
 public enum SkipReason { None, Binary, TooLarge, Sensitive, Excluded, Lfs }
 

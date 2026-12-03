@@ -1,6 +1,6 @@
-using RepoIndexer.Indexing;
+using RepoManager.Indexing;
 
-namespace RepoIndexer.Git;
+namespace RepoManager.Git;
 
 /// <summary>
 /// Produces { repo-relative path -> blob SHA } for the *working tree* of a worktree, i.e. including
