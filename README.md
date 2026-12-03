@@ -1,18 +1,44 @@
 # RepoManager
 
+Two independent .NET apps in one solution (`RepoManager.slnx`). Neither references the other; they only meet over MCP.
+
+| Project | What it is | Default URL | Run |
+|---|---|---|---|
+| [`RepoIndexer`](#repoindexer) | MCP server that indexes git repositories into Postgres/pgvector | http://127.0.0.1:5199 | `dotnet run --project RepoIndexer` |
+| [`RepoAgent`](#repoagent) | Blazor agent harness for running custom models, with MCP servers and built-in tools | http://127.0.0.1:5200 | `dotnet run --project RepoAgent` |
+
+To let the agent search code, add the indexer in RepoAgent's MCP tab as an HTTP server:
+`http://127.0.0.1:5199/mcp?worktree=<path>`.
+
+# RepoAgent
+
+A chat UI (Blazor Server) that runs an agent loop against any OpenAI-compatible or Ollama chat model.
+
+- **Model**: `Agent:Chat` in `RepoAgent/appsettings.json` (`Provider`, `Endpoint`, `Model`, timeouts, request cap per
+  turn, context window for the usage bar). API key: `dotnet user-secrets set Agent:Chat:ApiKey <key>` (run in `RepoAgent/`).
+- **Tools**: built-in `Read`, `Glob`, `Grep`, `Edit`, `Write` and `Run`, plus any MCP server (Streamable HTTP or stdio)
+  added in the MCP tab. Each tool or server is `Enabled`, `Ask` (approve every call) or `Disabled`; idle/max timeouts
+  are configurable, and secrets in tool output are redacted.
+- **Settings**: system prompt, reasoning effort, MCP servers and working directory are saved to
+  `RepoAgent/agent-settings.json` (git-ignored, API authorization headers are stored in plain text). The chat session
+  is kept in `%LOCALAPPDATA%\RepoAgent\session.json`.
+
+# RepoIndexer
+
 Watches local git repositories (all worktrees), keeps a hybrid vector + full-text index of their working-tree
 content in Postgres/pgvector, and exposes it to LLM agents as an MCP server.
 
-## Run
+
+### Run
 
 Prerequisite: Docker (for Postgres and, optionally, Ollama). Then:
 
 ```bash
 # set Indexer:Repositories in appsettings.json (or env: Indexer__Repositories__0=C:/path/to/repo)
-dotnet run
+dotnet run --project RepoIndexer
 ```
 
-That's all. On startup RepoManager, in order:
+That's all. On startup RepoIndexer, in order:
 
 1. **Starts what's missing** (`Infrastructure:AutoStartDockerCompose`, on by default): runs
    `docker compose up -d --wait` for Postgres, and for Ollama when it is the embedding provider, but only for
@@ -26,13 +52,13 @@ That's all. On startup RepoManager, in order:
 
 If Postgres can't be reached the app stops with a clear message instead of a stack trace. Set
 `Infrastructure:AutoStartDockerCompose=false` where there is no Docker (the Dockerfile already does).
-In Visual Studio pick the **RepoManager** launch profile, not "Container (Dockerfile)": the file watcher
+In Visual Studio pick the **RepoIndexer** launch profile, not "Container (Dockerfile)": the file watcher
 must run on the host.
 
 `Indexer:Embedding:Provider = "Hashing"` runs fully offline (deterministic, *not* semantic): no model server
 needed, useful for testing.
 
-### Embeddings via an OpenAI-compatible API
+#### Embeddings via an OpenAI-compatible API
 
 `Indexer:Embedding:Provider = "OpenAI"` uses any server that speaks the OpenAI embeddings API
 (`POST {Endpoint}/embeddings`) — OpenAI itself, hosted gateways such as runcrate.ai, vLLM, LM Studio...:
@@ -54,7 +80,7 @@ needed, useful for testing.
 - A hosted API embeds several requests in parallel, so `Concurrency` can be raised (default 4), unlike a
   CPU-bound local Ollama.
 
-### Tuning Ollama (embeddings)
+#### Tuning Ollama (embeddings)
 
 | Setting | Value | Why |
 |---|---|---|
@@ -73,7 +99,7 @@ At startup the model is loaded (warm-up request) and its vector size is checked 
 - The default model is now `snowflake-arctic-embed:33m` (arctic-embed-s, 384 dims, 512-token context): **3.6 chunks/s** on 2500-character chunks and **4.65 chunks/s** on 1200-character chunks, against 0.72 and 1.10 for `nomic-embed-text` in the same container (so roughly 5x faster; the 0.5 above was measured earlier with nomic).
 - Chunks of up to `Chunking:MaxChars` (1200) are about 450 tokens, under that 512-token context; denser code could exceed it, and Ollama then truncates silently. Switching models changes the vector size; the `chunks` table is then recreated and everything re-indexed automatically on the next startup.
 
-### Connect an agent
+#### Connect an agent
 
 Tell the server which worktree the agent works in through the MCP URL (`?worktree=` takes the worktree root, any
 folder inside it, or a unique branch name; a header `X-Worktree` works too). The session then sees **only that
@@ -130,14 +156,14 @@ to register and read (non-sensitive, non-binary) files of any repository the use
 `Indexer:AutoRegister:AllowedRoots` to your source folders (or `Enabled=false` and list repositories in
 `Indexer:Repositories`). `?worktree=` is a guard against agents mixing worktrees up, not authentication.
 
-### Read-your-writes
+#### Read-your-writes
 
 Every tool call first forces an immediate re-scan of the worktree and waits for it (typically ~0.2 s when
 nothing big changed), so an edit made a moment ago is searchable in the very next call, regardless of the
 file-watcher debounce. If indexing takes longer than `Indexer:QueryFreshnessTimeoutSeconds` (a big first index),
 the response comes back anyway with `indexUpToDate: false` and a `warning`.
 
-## How it works
+### How it works
 
 ```
 FileSystemWatcher (each worktree + shared .git dir)
@@ -150,7 +176,7 @@ FileSystemWatcher (each worktree + shared .git dir)
 MCP (/mcp?worktree=...): list_worktrees · search_code (vector + FTS, RRF) · find_symbol · index_status
 ```
 
-### What is not indexed
+#### What is not indexed
 
 | Never | How it is handled |
 |---|---|
@@ -168,7 +194,7 @@ anything into `.git/lfs/objects` (with the filter active, `git ls-files --modifi
 LFS file). Answers are cached per worktree; editing a `.gitattributes` re-evaluates everything on the next query, and
 a repository without any attributes file pays nothing. Global attribute files (`core.attributesFile`) are not consulted.
 
-### Chunking
+#### Chunking
 
 | Language | Chunker | Chunk symbol |
 |---|---|---|
@@ -182,14 +208,14 @@ its class, a Markdown chunk knows its heading trail).
 Parsing is per file and syntax-only: no project or solution loading, so multi-project solutions work the same as
 single projects. The path tells you the project; the same type name in two projects gives two hits.
 
-### `find_symbol`
+#### `find_symbol`
 
 A `symbols` table has one row per C# declaration (types, methods, constructors, properties, fields, events,
 indexers, operators, enum members) with qualified name, kind, signature and exact line range, independent of how
 the file was chunked. `find_symbol("Pipeline.Step3")` ranks: exact simple name, qualified-name suffix, name prefix,
 substring; types before members. Markdown headings are not symbols (use `search_code`).
 
-### Changing the chunkers
+#### Changing the chunkers
 
 Bump `IndexFormat.Version` when chunking or symbol extraction changes. Blobs stored with an older version are
 re-chunked and re-embedded once at the next scan (git hashes don't change when *we* change, so nothing else would
@@ -201,10 +227,10 @@ from git, and a periodic reconcile covers dropped events.
 
 | Path | Purpose |
 |---|---|
-| `db/schema.sql` | Tables + HNSW / GIN indexes |
-| `src/Git` | git CLI wrapper, worktree discovery, working-tree snapshot |
-| `src/Watching` | File-system watchers → debounced requests |
-| `src/Indexing` | Queue, worker, chunker, file classification, worktree registry |
-| `src/Storage` | Npgsql data access |
-| `src/Search` | Hybrid retrieval |
-| `src/Mcp` | Agent-facing tools |
+| `RepoIndexer/db/schema.sql` | Tables + HNSW / GIN indexes |
+| `RepoIndexer/src/Git` | git CLI wrapper, worktree discovery, working-tree snapshot |
+| `RepoIndexer/src/Watching` | File-system watchers → debounced requests |
+| `RepoIndexer/src/Indexing` | Queue, worker, chunker, file classification, worktree registry |
+| `RepoIndexer/src/Storage` | Npgsql data access |
+| `RepoIndexer/src/Search` | Hybrid retrieval |
+| `RepoIndexer/src/Mcp` | Agent-facing tools |

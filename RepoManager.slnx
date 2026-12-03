@@ -1,3 +1,4 @@
 <Solution>
-  <Project Path="RepoManager.csproj" />
+  <Project Path="RepoAgent/RepoAgent.csproj" />
+  <Project Path="RepoIndexer/RepoIndexer.csproj" />
 </Solution>

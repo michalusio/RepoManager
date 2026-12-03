@@ -1,0 +1,27 @@
+@page "/"
+@inject AgentConfig Config
+
+<PageTitle>RepoAgent</PageTitle>
+
+<div class="app">
+    <div class="tabs">
+        @foreach (var t in new[] { "MCP", "Prompt", "Chat" })
+        {
+            var tab = t;
+            <button class="tab @(_tab == tab ? "active" : "")" @onclick="() => _tab = tab">@tab</button>
+        }
+    </div>
+
+    @* All tabs stay mounted (just hidden) so chat history, scroll position and half-typed input survive tab switches. *@
+    <div class="pane @Hidden("MCP")"><McpTab /></div>
+    <div class="pane @Hidden("Prompt")"><PromptTab /></div>
+    <div class="pane @Hidden("Chat")"><ChatTab /></div>
+</div>
+
+@code {
+    private string _tab = "Chat";
+
+    private string Hidden(string tab) => _tab == tab ? "" : "hidden";
+
+    protected override Task OnInitializedAsync() => Config.EnsureLoadedAsync();
+}
