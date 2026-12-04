@@ -1,17 +1,25 @@
 @inject AgentConfig Config
+@inject ChatHost Host
 @inject IChatClient Client
 @inject IJSRuntime JS
 @inject TokenCounter Tok
 @inject Microsoft.Extensions.Options.IOptions<RepoAgent.Configuration.AgentOptions> Options
 
 <div class="chat">
-    <div id="log">
+    <div class="log" id="log-@Info.Id">
         @foreach (var m in _view.Where(x => !x.Hidden))
         {
             <div class="m @m.Kind">
                 @if (m.Detail is not null)
                 {
-                    <details open="@(m.Request is not null && m.Approved is null)"><summary>@m.Text</summary><pre>@m.Detail</pre></details>
+                    <details open="@(m.Request is not null && m.Approved is null)"><summary>@m.Text</summary>@if (DiffLines(m) is { } diff)
+                    {
+                        <pre class="diff">@foreach (var (sign, line) in diff) {<span class="@(sign == '+' ? "add" : sign == '-' ? "del" : "ctx")">@sign @line</span>}</pre>
+                    }
+                    else
+                    {
+                        <pre>@m.Detail</pre>
+                    }</details>
                 }
                 else if (m.Kind == "text")
                 {
@@ -68,7 +76,7 @@
         {
             <button style="flex:0" @onclick="ContinueAsync" title="Let the agent keep going for another turn's worth of requests">Continue</button>
         }
-        <button style="flex:0;background:#555" disabled="@_busy" title="Discard the saved conversation" @onclick="NewSession">New</button>
+        <button style="flex:0;background:#555" disabled="@_busy" title="Clear this session" @onclick="NewSession">Clear</button>
     </div>
 </div>
 
@@ -90,20 +98,74 @@
         public bool Sent { get; set; }
     }
 
+    // Edit/Write calls are shown as a diff: removed lines red, added lines green, unchanged edges of an Edit as context.
+    private static List<(char Sign, string Line)>? DiffLines(Item m)
+    {
+        if (m.Detail is null || !m.Kind.StartsWith("builtin") || m.Kind.Contains("result")) return null;
+        static string[] Lines(string s) => s.Length == 0 ? [] : s.Replace("\r\n", "\n").Split('\n');
+        if (m.Text.StartsWith("? Approve Write ") || m.Text.StartsWith("⚙ Write "))
+            return [.. Lines(m.Detail).Select(l => ('+', l))];
+        const string OldMark = "--- old\n", NewMark = "\n+++ new\n", AllMark = "\n(replace all occurrences)";
+        if (!(m.Text.StartsWith("? Approve Edit ") || m.Text.StartsWith("⚙ Edit ")) || !m.Detail.StartsWith(OldMark)) return null;
+        var rest = m.Detail[OldMark.Length..];
+        var cut = rest.IndexOf(NewMark, StringComparison.Ordinal);
+        if (cut < 0) return null;
+        var oldText = rest[..cut];
+        var newText = rest[(cut + NewMark.Length)..];
+        var note = "";
+        var nl = newText.LastIndexOf(AllMark, StringComparison.Ordinal);
+        if (nl >= 0) { note = AllMark[1..]; newText = newText[..nl]; }
+        string[] a = Lines(oldText), b = Lines(newText);
+        int pre = 0, suf = 0;
+        while (pre < a.Length && pre < b.Length && a[pre] == b[pre]) pre++;
+        while (suf < a.Length - pre && suf < b.Length - pre && a[^(suf + 1)] == b[^(suf + 1)]) suf++;
+        var r = new List<(char, string)>();
+        r.AddRange(a[..pre].Select(l => (' ', l)));
+        r.AddRange(a[pre..(a.Length - suf)].Select(l => ('-', l)));
+        r.AddRange(b[pre..(b.Length - suf)].Select(l => ('+', l)));
+        r.AddRange(a[(a.Length - suf)..].Select(l => (' ', l)));
+        if (note.Length > 0) r.Add((' ', note));
+        return r;
+    }
+
     private readonly List<Item> _view = [];
     private readonly List<ChatMessage> _history = [];
 
-    // --- Session persistence: the conversation survives page reloads and restarts (one session, JSON file). ---
-    private static readonly string SessionFile = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RepoAgent", "session.json");
+    [Parameter, EditorRequired] public ChatInfo Info { get; set; } = null!;
+
+    // --- Persistence: each chat of a session is its own JSON file, so conversations survive reloads and restarts. ---
+    private string SessionFile => Host.ChatFile(Info.Id);
 
     private sealed record ItemDto(string Kind, string Text, string? Detail, List<string>? Images, bool Hidden,
         ToolApprovalRequestContent? Request, bool? Approved, bool Sent);
 
     private sealed record SessionDto(List<ItemDto> View, List<ChatMessage> History);
 
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        // A subagent tab starts working on its task as soon as it appears.
+        if (firstRender && Info.InitialPrompt is { } p && _history.Count == 0)
+        {
+            Info.InitialPrompt = null;
+            _view.Add(new("user", p));
+            _history.Add(new ChatMessage(ChatRole.User, p));
+            await RunAsync(dropOnError: 1);
+        }
+    }
+
+    // Completes the parent's run_subagent call once the subagent has nothing left to do.
+    private void CheckDone()
+    {
+        if (Info.Done is null || _busy || Pending || _limitHit) return;
+        var last = _view.LastOrDefault(i => !i.Hidden);
+        Info.Done.TrySetResult(last?.Kind == "error" && last.Text != "Stopped."
+            ? "Subagent failed: " + last.Text
+            : _history.LastOrDefault(m => m.Role == ChatRole.Assistant && m.Text.Length > 0)?.Text ?? "(the subagent produced no output)");
+    }
+
     protected override void OnInitialized()
     {
+        Info.Stop = Stop;
         try
         {
             if (!File.Exists(SessionFile)) return;
@@ -297,6 +359,27 @@
 
     private async Task RunAsync(int dropOnError)
     {
+        Info.Busy = true;
+        Host.NotifyChanged();
+        try { await RunCoreAsync(dropOnError); }
+        finally
+        {
+            Info.Busy = false;
+            if (Host.ActiveId != Info.Id) Info.Attention = true;
+            Host.NotifyChanged();
+            CheckDone();
+        }
+    }
+
+    private AITool SubagentTool() => AIFunctionFactory.Create(
+        (string task, string? title = null, CancellationToken ct = default) =>
+            Host.RunSubagentAsync(Info.Id, string.IsNullOrWhiteSpace(title) ? "Subagent" : title.Trim(), task, ct),
+        "run_subagent",
+        "Delegate a self-contained task to a subagent. It runs in its own chat tab with the same tools and a fresh context, " +
+        "and this call returns its final answer. Give it all the context it needs in 'task'; 'title' is a short tab label.");
+
+    private async Task RunCoreAsync(int dropOnError)
+    {
         _busy = true;
         _limitHit = false;
         _cts = new CancellationTokenSource();
@@ -312,7 +395,7 @@
         var updates = new List<ChatResponseUpdate>();
         var options = new ChatOptions
         {
-            Tools = Config.Tools,
+            Tools = Info.ParentId is null ? [.. Config.Tools, SubagentTool()] : Config.Tools, // subagents can't spawn subagents
             AdditionalProperties = new()
             {
                 [QueueInjectingChatClient.LimitKey] = new RequestLimit(Options.Value.Chat.MaxModelRequestsPerTurn > 0 ? Options.Value.Chat.MaxModelRequestsPerTurn : int.MaxValue),
@@ -392,7 +475,7 @@
                     }
                 }
                 StateHasChanged();
-                await JS.InvokeVoidAsync("eval", "var l=document.getElementById('log');if(l.scrollHeight-l.scrollTop-l.clientHeight<60)l.scrollTop=l.scrollHeight");
+                await JS.InvokeVoidAsync("eval", $"var l=document.getElementById('log-{Info.Id}');if(l.scrollHeight-l.scrollTop-l.clientHeight<60)l.scrollTop=l.scrollHeight");
             }
             }
             catch (IterationLimitException ex)

@@ -11,6 +11,7 @@ builder.Services.Configure<AgentOptions>(builder.Configuration.GetSection("Agent
 builder.Services.AddRazorComponents().AddInteractiveServerComponents();
 builder.Services.AddSingleton<AgentConfig>();
 builder.Services.AddSingleton<TokenCounter>();
+builder.Services.AddScoped<ChatHost>();
 builder.Services.AddSingleton<IChatClient>(sp => ChatClientFactory.Create(sp.GetRequiredService<IOptions<AgentOptions>>().Value.Chat, sp.GetRequiredService<ILoggerFactory>()));
 
 var app = builder.Build();
