@@ -1,4 +1,5 @@
 using System.ClientModel;
+using System.Collections.Concurrent;
 using Microsoft.Extensions.AI;
 using OllamaSharp;
 using Microsoft.Extensions.Logging;
@@ -13,18 +14,22 @@ public static class ChatClientFactory
     public const string SourceName = "RepoAgent.Agent";
 
     /// <summary>The provider client wrapped with automatic MCP/function tool invocation.</summary>
-    public static IChatClient Create(CfgChatOptions o, ILoggerFactory loggerFactory)
+    public static IChatClient Create(CfgChatOptions o, AgentConfig config, ILoggerFactory loggerFactory)
     {
         var timeout = TimeSpan.FromSeconds(Math.Max(10, o.RequestTimeoutSeconds));
-        IChatClient raw;
+        Func<string> model = () => config.ActiveModel;        IChatClient raw;
         if (o.Provider == "Ollama")
-            raw = new OllamaApiClient(new HttpClient { BaseAddress = new Uri(o.Endpoint), Timeout = timeout }, o.Model);
+        {
+            var http = new HttpClient { BaseAddress = new Uri(o.Endpoint), Timeout = timeout };
+            raw = new ModelSelectingChatClient(m => new OllamaApiClient(http, m), model);
+        }
         else
         {
             var key = string.IsNullOrWhiteSpace(o.ApiKey) ? "not-needed" : o.ApiKey.Trim();
             var client = new OpenAIClient(new ApiKeyCredential(key),
                 new OpenAIClientOptions { Endpoint = new Uri(o.Endpoint), NetworkTimeout = timeout });
-            raw = client.GetChatClient(o.Model).AsIChatClient();
+            // ModelSelectingChatClient: the provider client is created per model on demand, so the selection can change per request.
+            raw = new ModelSelectingChatClient(m => client.GetChatClient(m).AsIChatClient(), model);
         }
         // Builder order: first = outermost. The injector sits INSIDE function invocation so it sees every model request
         // of the tool loop (the "next window" after tool results are ready).
@@ -37,6 +42,43 @@ public static class ChatClientFactory
             .Use(inner => new QueueInjectingChatClient(inner))
             .Use(inner => new RetryingChatClient(inner))
             .Build();
+    }
+}
+
+/// <summary>
+/// Picks the raw provider client per request based on the model selected in <see cref="AgentConfig"/>, so changing
+/// the dropdown takes effect on the next model request without restarting the app. Provider clients are cached per model.
+/// </summary>
+public sealed class ModelSelectingChatClient(Func<string, IChatClient> clientFactory, Func<string> model) : IChatClient, IDisposable
+{
+    private readonly ConcurrentDictionary<string, IChatClient> _clients = new();
+    private bool _disposed;
+
+    private IChatClient Inner
+    {
+        get
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return _clients.GetOrAdd(model(), clientFactory);
+        }
+    }
+
+    public Task<ChatResponse> GetResponseAsync(
+        IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+        => Inner.GetResponseAsync(messages, options, cancellationToken);
+
+    public IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
+        IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+        => Inner.GetStreamingResponseAsync(messages, options, cancellationToken);
+
+    public object? GetService(Type serviceType, object? serviceKey = null) => Inner.GetService(serviceType, serviceKey);
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        foreach (var c in _clients.Values) c.Dispose();
+        _clients.Clear();
     }
 }
 
