@@ -408,3 +408,18 @@ pre.diff span {
     pre.diff span.add { background: rgba(60,160,80,.25) }
     pre.diff span.del { background: rgba(200,70,70,.25) }
     pre.diff span.ctx { color: #888 }
+
+.tab-rename {
+    width: 140px;
+    margin: 2px 4px 0
+}
+
+/* Messages from other sessions */
+.m.peer {
+    background: #2b2540;
+    border-left: 3px solid #8a63d2
+}
+
+    .m.peer.ask {
+        border-left-style: dashed
+    }

@@ -18,6 +18,14 @@
         }
     </select>
 
+    <h3>Model</h3>
+    <select value="@(Config.Model ?? Config.ActiveModel)" @onchange="OnModelChanged">
+        @foreach (var m in Config.ModelChoices)
+        {
+            <option value="@m">@m</option>
+        }
+    </select>
+
     <h3>System prompt</h3>
     <textarea rows="12" value="@Config.SystemPrompt" @onchange="OnPromptChanged"></textarea>
     <h3>Appended (read-only)</h3>
@@ -54,6 +62,11 @@
     {
         Config.Effort = Enum.Parse<Effort>(e.Value!.ToString()!);
         Config.Save();
+    }
+
+    private void OnModelChanged(ChangeEventArgs e)
+    {
+        Config.Model = e.Value?.ToString();
     }
 
     private void OnPromptChanged(ChangeEventArgs e)

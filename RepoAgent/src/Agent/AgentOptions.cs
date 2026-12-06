@@ -11,6 +11,8 @@ public sealed class ChatOptions
     public string Provider { get; set; } = "OpenAI";
     public string Endpoint { get; set; } = "https://api.runcrate.ai/v1";
     public string Model { get; set; } = "zai-org/GLM-5.3";
+    /// <summary>Models offered by the Prompt tab's Model dropdown. An empty selection uses <see cref="Model"/>.</summary>
+    public List<string> Models { get; set; } = [];
     /// <summary>Prefer user-secrets: Indexer:Chat:ApiKey.</summary>
     public string? ApiKey { get; set; }
     public int RequestTimeoutSeconds { get; set; } = 600;

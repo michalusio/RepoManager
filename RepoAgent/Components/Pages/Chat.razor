@@ -17,7 +17,17 @@
         {
             var chat = c;
             <span class="tab-group @(chat.ParentId is null ? "" : "sub") @(_tab == chat.Id ? "active" : "") @(chat.Attention ? "attn" : "")">
-                <button class="tab @(chat.ParentId is null ? "" : "sub") @(_tab == chat.Id ? "active" : "")" title="@(chat.ParentId is null ? "" : "Subagent")" @onclick="() => Tab = chat.Id">@(chat.ParentId is null ? "" : "↳ ")@chat.Title@if (chat.Busy) {<span class="spin" title="Working"></span>}</button>
+                @if (_renaming == chat.Id)
+                {
+                    <input class="tab-rename" @ref="_renameRef" value="@chat.Title" @onchange="e => Rename(chat.Id, e.Value?.ToString())"
+                           @onkeydown="OnRenameKey" @onblur="() => _renaming = null" />
+                }
+                else
+                {
+                    <button class="tab @(chat.ParentId is null ? "" : "sub") @(_tab == chat.Id ? "active" : "")"
+                            title="@(chat.ParentId is not null ? "Subagent" : chat.WaitingOn is { } w ? $"Waiting for a reply from {w}" : "Double-click to rename")"
+                            @onclick="() => Tab = chat.Id" @ondblclick="() => StartRename(chat)">@(chat.ParentId is null ? "" : "↳ ")@chat.Title@if (chat.Busy) {<span class="spin" title="@(chat.WaitingOn is { } w2 ? $"Waiting for a reply from {w2}" : "Working")"></span>}</button>
+                }
                 <button class="tab-close" disabled="@chat.Busy" title="Close" @onclick="() => CloseChat(chat.Id)">×</button>
             </span>
         }
@@ -65,6 +75,30 @@
     });
 
     private void AddChat() => Tab = Host.AddChat().Id;
+
+    private string? _renaming;
+    private ElementReference _renameRef;
+    private bool _focusRename;
+
+    private void StartRename(AgentSession chat)
+    {
+        if (chat.ParentId is not null) return;
+        _renaming = chat.Id;
+        _focusRename = true;
+    }
+
+    private void OnRenameKey(KeyboardEventArgs e) { if (e.Key == "Escape") _renaming = null; }
+
+    private void Rename(string id, string? name)
+    {
+        _renaming = null;
+        if (name is not null) Host.Rename(id, name);
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (_focusRename) { _focusRename = false; await _renameRef.FocusAsync(); }
+    }
 
     private void CloseChat(string id) => Host.Close(id);
 

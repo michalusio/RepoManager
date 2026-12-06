@@ -1,42 +1,39 @@
+using System.Collections.Concurrent;
+using System.Text;
 using System.Text.Json;
+using Microsoft.Extensions.AI;
+using Microsoft.Extensions.Options;
 
 namespace RepoAgent.Agent;
 
-/// <summary>One chat tab. A chat with a <see cref="ParentId"/> is a subagent opened by that chat.</summary>
-public sealed class ChatInfo(string id, string title, string? parentId)
-{
-    public string Id { get; } = id;
-    public string Title { get; set; } = title;
-    public string? ParentId { get; } = parentId;
-    /// <summary>Task a subagent tab starts with (consumed by the tab when it first renders).</summary>
-    public string? InitialPrompt { get; set; }
-    /// <summary>Completed with the subagent's final answer once it is finished.</summary>
-    public TaskCompletionSource<string>? Done { get; set; }
-    public bool Busy { get; set; }
-    /// <summary>Finished or needs the user while its tab was not in view; the tab flashes until opened.</summary>
-    public bool Attention { get; set; }
-    public Action? Stop { get; set; }
-}
-
 /// <summary>
-/// Per-circuit state: the open chat tabs. Each top-level tab is one session (its own conversation, persisted under LocalAppData);
-/// subagents are sub-tabs belonging to the session that spawned them.
+/// App-wide owner of all sessions (top-level tabs) and their subagent sub-tabs, and the post office between sessions.
+/// Singleton: sessions and their runs outlive any page/circuit. Everything persists under LocalAppData.
 /// </summary>
-public sealed class ChatHost
+public sealed class ChatHost(AgentConfig config, IChatClient client, IOptions<RepoAgent.Configuration.AgentOptions> options)
 {
+    private const int MaxHop = 6;               // depth of a back-and-forth chain started by one user message
+    private const int MaxMessageChars = 8000;
+    private const int MaxWaitSeconds = 600;
+
     private static readonly string Root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RepoAgent");
     private static readonly string Dir = Path.Combine(Root, "chats");
 
     private sealed record ChatDto(string Id, string Title, string? ParentId);
 
     private readonly object _lock = new();
-    private readonly List<ChatInfo> _chats = [];
+    private readonly List<AgentSession> _chats = [];
     private bool _init;
+
+    // Peer messaging
+    private readonly ConcurrentDictionary<string, PeerMessage> _messages = new();
+    private readonly ConcurrentDictionary<string, TaskCompletionSource<string>> _waiters = new();
+    private Dictionary<string, bool> _perm = []; // "fromId>toId" -> allowed (true) / blocked (false); absent = ask
 
     public event Action? Changed;
     /// <summary>Id of the tab in view ("MCP"/"Prompt" for the other tabs).</summary>
     public string ActiveId { get; set; } = "";
-    public IReadOnlyList<ChatInfo> Chats { get { lock (_lock) return [.. _chats]; } }
+    public IReadOnlyList<AgentSession> Chats { get { lock (_lock) return [.. _chats]; } }
 
     public void NotifyChanged() => Changed?.Invoke();
 
@@ -44,10 +41,15 @@ public sealed class ChatHost
 
     private static string NewId() => Guid.NewGuid().ToString("N")[..8];
 
+    private AgentSession Create(string id, string title, string? parentId) => new(id, title, parentId, this, config, client, options);
+
     public void Init()
     {
-        if (_init) return;
-        _init = true;
+        lock (_lock)
+        {
+            if (_init) return;
+            _init = true;
+        }
         try
         {
             var index = Path.Combine(Dir, "index.json");
@@ -59,32 +61,61 @@ public sealed class ChatHost
                 File.WriteAllText(index, JsonSerializer.Serialize(new List<ChatDto> { new("main", "Session 1", null) }));
             }
             if (File.Exists(index))
-                lock (_lock)
-                    _chats.AddRange((JsonSerializer.Deserialize<List<ChatDto>>(File.ReadAllText(index)) ?? [])
-                        .Select(c => new ChatInfo(c.Id, c.Title, c.ParentId)));
+            {
+                var loaded = (JsonSerializer.Deserialize<List<ChatDto>>(File.ReadAllText(index)) ?? [])
+                    .Select(c => Create(c.Id, c.Title, c.ParentId)).ToList();
+                foreach (var s in loaded) s.Load();
+                lock (_lock) _chats.AddRange(loaded);
+            }
+            var peers = Path.Combine(Dir, "peers.json");
+            if (File.Exists(peers)) _perm = JsonSerializer.Deserialize<Dictionary<string, bool>>(File.ReadAllText(peers)) ?? [];
         }
         catch { /* start fresh */ }
-        if (_chats.Count == 0) AddChat();
+        if (Chats.Count == 0) AddChat();
     }
 
     /// <summary>Starts a new session (a new top-level tab).</summary>
-    public ChatInfo AddChat()
+    public AgentSession AddChat()
     {
-        ChatInfo info;
+        AgentSession s;
         lock (_lock)
         {
-            info = new ChatInfo(NewId(), $"Session {_chats.Count(c => c.ParentId is null) + 1}", null);
-            _chats.Add(info);
+            s = Create(NewId(), UniqueName($"Session {_chats.Count(c => c.ParentId is null) + 1}", null), null);
+            _chats.Add(s);
         }
         SaveIndex();
         Changed?.Invoke();
-        return info;
+        return s;
+    }
+
+    // Names are how agents address each other, so top-level names are unique. Call under no lock; takes it.
+    private string UniqueName(string name, string? exceptId)
+    {
+        lock (_lock)
+        {
+            var taken = _chats.Where(c => c.ParentId is null && c.Id != exceptId).Select(c => c.Title).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            if (!taken.Contains(name)) return name;
+            for (var i = 2; ; i++) if (!taken.Contains($"{name} ({i})")) return $"{name} ({i})";
+        }
+    }
+
+    public void Rename(string id, string name)
+    {
+        name = name.Trim();
+        if (name.Length > 40) name = name[..40];
+        if (name.Length == 0) return;
+        AgentSession? s;
+        lock (_lock) s = _chats.FirstOrDefault(c => c.Id == id && c.ParentId is null);
+        if (s is null) return;
+        s.Title = UniqueName(name, id);
+        SaveIndex();
+        Changed?.Invoke();
     }
 
     /// <summary>Closes a session and its subagents, deleting their saved conversations.</summary>
     public void Close(string id)
     {
-        List<ChatInfo> gone;
+        List<AgentSession> gone;
         lock (_lock)
         {
             gone = [.. _chats.Where(c => c.Id == id || c.ParentId == id)];
@@ -92,7 +123,11 @@ public sealed class ChatHost
         }
         foreach (var c in gone)
         {
+            config.BuiltIn.ForgetReads(c.Id);
+            config.BuiltIn.Leases.Release(c.Id);
             c.Done?.TrySetResult("The subagent tab was closed by the user before it finished.");
+            foreach (var m in _messages.Values.Where(m => m.ToId == c.Id))
+                if (_waiters.TryRemove(m.Id, out var w)) w.TrySetResult($"Session \"{c.Title}\" was closed before it replied.");
             try { File.Delete(ChatFile(c.Id)); } catch { }
         }
         if (Chats.Count == 0) AddChat(); else { SaveIndex(); Changed?.Invoke(); }
@@ -101,22 +136,21 @@ public sealed class ChatHost
     /// <summary>Opens a subagent tab running <paramref name="task"/> and returns its final answer.</summary>
     public async Task<string> RunSubagentAsync(string parentId, string title, string task, CancellationToken ct)
     {
-        var info = new ChatInfo(NewId(), title, parentId)
-        {
-            InitialPrompt = task,
-            Done = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously),
-        };
+        var s = Create(NewId(), title, parentId);
+        s.InitialPrompt = task;
+        s.Done = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         lock (_lock)
         {
             // Sub-tabs sit right after their parent (and its earlier sub-tabs).
             var at = _chats.FindLastIndex(c => c.ParentId == parentId);
             if (at < 0) at = _chats.FindIndex(c => c.Id == parentId);
-            _chats.Insert(at < 0 ? _chats.Count : at + 1, info);
+            _chats.Insert(at < 0 ? _chats.Count : at + 1, s);
         }
         SaveIndex();
         Changed?.Invoke();
-        using var reg = ct.Register(() => { info.Stop?.Invoke(); info.Done.TrySetCanceled(ct); });
-        return await info.Done.Task;
+        using var reg = ct.Register(() => { s.Stop(); s.Done.TrySetCanceled(ct); });
+        s.Begin();
+        return await s.Done.Task;
     }
 
     public void SaveIndex()
@@ -128,5 +162,158 @@ public sealed class ChatHost
                 JsonSerializer.Serialize(Chats.Select(c => new ChatDto(c.Id, c.Title, c.ParentId)).ToList()));
         }
         catch { /* best-effort */ }
+    }
+
+    // ================================================================ messaging between sessions
+
+    /// <summary>The functions behind a top-level session's own built-in tools (see <see cref="BuiltInTools.ForSession"/>).</summary>
+    public IReadOnlyDictionary<string, AIFunction> SessionFunctions(AgentSession me) => new Dictionary<string, AIFunction>
+    {
+        ["Subagent"] = AIFunctionFactory.Create(
+            (string task, string? title = null, CancellationToken ct = default) =>
+                RunSubagentAsync(me.Id, string.IsNullOrWhiteSpace(title) ? "Subagent" : title.Trim(), task, ct),
+            "Subagent",
+            "Delegate a self-contained task to a subagent. It runs in its own chat tab with the same tools and a fresh context, " +
+            "and this call returns its final answer. Give it all the context it needs in 'task'; 'title' is a short tab label."),
+        ["ListSessions"] = AIFunctionFactory.Create(() => ListSessions(me), "ListSessions",
+            "Lists the other sessions (separate agents with their own conversations) you can message: name, id, status and what they last said."),
+        ["SendMessage"] = AIFunctionFactory.Create((string to, string text, int wait_seconds = 0, CancellationToken ct = default) => SendMessageAsync(me, to, text, wait_seconds, ct),
+            "SendMessage",
+            "Sends a message to another session (by name or id). It is delivered when that session is ready; an idle session is woken up. " +
+            "With wait_seconds > 0 this call waits for its reply (max 600); otherwise any reply arrives later as a message in your conversation. " +
+            "The user may have to approve the first message between two sessions."),
+        ["Reply"] = AIFunctionFactory.Create((string message_id, string text) => Reply(me, message_id, text), "Reply",
+            "Answers a message you received from another session. message_id is the id shown in the message header."),
+    };
+
+    public string? TitleOf(string id) { lock (_lock) return _chats.FirstOrDefault(c => c.Id == id)?.Title; }
+
+    private AgentSession? Find(string? id) { lock (_lock) return _chats.FirstOrDefault(c => c.Id == id && c.ParentId is null); }
+
+    private string ListSessions(AgentSession me)
+    {
+        var sb = new StringBuilder();
+        foreach (var s in Chats.Where(c => c.ParentId is null))
+        {
+            var last = s.Snapshot().History.LastOrDefault(m => m.Role == ChatRole.Assistant && m.Text.Length > 0)?.Text ?? "";
+            last = last.ReplaceLineEndings(" ");
+            if (last.Length > 100) last = last[..100] + "…";
+            sb.AppendLine($"- \"{s.Title}\" (id {s.Id}){(s == me ? " [you]" : "")}: {s.Status}" + (last.Length > 0 ? $"; last said: {last}" : ""));
+        }
+        return sb.Length == 0 ? "(no sessions)" : sb.ToString().TrimEnd();
+    }
+
+    private async Task<string> SendMessageAsync(AgentSession from, string to, string text, int wait, CancellationToken ct)
+    {
+        AgentSession? target;
+        lock (_lock)
+        {
+            var hits = _chats.Where(c => c.ParentId is null && (c.Id == to || string.Equals(c.Title, to, StringComparison.OrdinalIgnoreCase))).ToList();
+            if (hits.Count != 1) return hits.Count == 0 ? $"Error: no session named or with id \"{to}\". Use ListSessions." : $"Error: \"{to}\" is ambiguous; use the id.";
+            target = hits[0];
+        }
+        if (target == from) return "Error: that is your own session.";
+        if (string.IsNullOrWhiteSpace(text)) return "Error: the message is empty.";
+        if (text.Length > MaxMessageChars) return $"Error: the message is too long (max {MaxMessageChars} characters).";
+        text = RedactingAIFunction.Redact(text); // secrets never travel between sessions
+        var hop = from.CurrentHop + 1;
+        if (hop > MaxHop) return "Error: this conversation between sessions has gone on long enough (depth limit). Stop messaging and report to the user.";
+        if (Permission(from.Id, target.Id) == false) return $"Error: the user blocked messages from you to \"{target.Title}\".";
+        wait = Math.Clamp(wait, 0, MaxWaitSeconds);
+        if (wait > 0 && WouldDeadlock(from, target)) return $"Error: \"{target.Title}\" is (indirectly) waiting for a reply from you, so waiting for it would deadlock. Send without waiting.";
+
+        var m = new PeerMessage(NewId(), from.Id, from.Title, target.Id, text, hop, null, DateTime.UtcNow);
+        _messages[m.Id] = m;
+        TaskCompletionSource<string>? tcs = null;
+        if (wait > 0)
+        {
+            tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            _waiters[m.Id] = tcs;
+            from.WaitingOn = target.Title;
+            from.WaitingOnId = target.Id;
+            NotifyChanged();
+        }
+        var held = Deliver(m, target);
+        if (tcs is null)
+            return $"Message {m.Id} sent to \"{target.Title}\"" + (held ? " (the user must approve first contact before it is delivered)" : "") +
+                   ". Any reply arrives as a message in your conversation.";
+        try
+        {
+            return await tcs.Task.WaitAsync(TimeSpan.FromSeconds(wait), ct);
+        }
+        catch (TimeoutException)
+        {
+            return $"No reply from \"{target.Title}\" within {wait}s. The message stays queued; a reply, if any, will arrive later as a message.";
+        }
+        finally
+        {
+            _waiters.TryRemove(m.Id, out _);
+            from.WaitingOn = null;
+            from.WaitingOnId = null;
+            NotifyChanged();
+        }
+    }
+
+    private string Reply(AgentSession from, string messageId, string text)
+    {
+        if (!_messages.TryGetValue(messageId, out var orig) || orig.ToId != from.Id) return $"Error: no message {messageId} was sent to you.";
+        if (Find(orig.FromId) is not { } sender) return "Error: that session no longer exists.";
+        if (string.IsNullOrWhiteSpace(text)) return "Error: the reply is empty.";
+        if (text.Length > MaxMessageChars) return $"Error: the reply is too long (max {MaxMessageChars} characters).";
+        text = RedactingAIFunction.Redact(text);
+        var hop = from.CurrentHop + 1;
+        if (hop > MaxHop) return "Error: this conversation between sessions has gone on long enough (depth limit). Stop messaging and report to the user.";
+        var m = new PeerMessage(NewId(), from.Id, from.Title, sender.Id, text, hop, messageId, DateTime.UtcNow);
+        _messages[m.Id] = m;
+        if (_waiters.TryRemove(messageId, out var w)) w.TrySetResult($"Reply from \"{from.Title}\":\n{text}"); // the sender is blocked on exactly this
+        else sender.ReceivePeer(m); // replies to a message you were sent need no new permission
+        return "Reply sent.";
+    }
+
+    // First message between two sessions needs the user's OK (remembered per direction).
+    private bool Deliver(PeerMessage m, AgentSession target)
+    {
+        if (Permission(m.FromId, m.ToId) == true) { target.ReceivePeer(m); return false; }
+        target.AskPeer(m);
+        return true;
+    }
+
+    /// <summary>The user answered a first-contact prompt in the recipient's tab.</summary>
+    public void ResolvePeerRequest(PeerMessage m, PeerChoice choice)
+    {
+        if (choice != PeerChoice.Once) SetPermission(m.FromId, m.ToId, choice == PeerChoice.Always);
+        if (choice == PeerChoice.Block)
+        {
+            if (_waiters.TryRemove(m.Id, out var w)) w.TrySetResult("The user blocked this message; it was not delivered.");
+            return;
+        }
+        if (Find(m.ToId) is { } target) target.ReceivePeer(m);
+    }
+
+    private bool? Permission(string from, string to) { lock (_perm) return _perm.TryGetValue($"{from}>{to}", out var v) ? v : null; }
+
+    private void SetPermission(string from, string to, bool allowed)
+    {
+        lock (_perm) _perm[$"{from}>{to}"] = allowed;
+        try
+        {
+            Directory.CreateDirectory(Dir);
+            string json;
+            lock (_perm) json = JsonSerializer.Serialize(_perm);
+            File.WriteAllText(Path.Combine(Dir, "peers.json"), json);
+        }
+        catch { /* best-effort */ }
+    }
+
+    // Following "is waiting for a reply from" edges from the target must not lead back to the sender.
+    private bool WouldDeadlock(AgentSession from, AgentSession target)
+    {
+        var cur = target;
+        for (var i = 0; i < 32 && cur is not null; i++)
+        {
+            if (cur == from) return true;
+            cur = Find(cur.WaitingOnId);
+        }
+        return false;
     }
 }
