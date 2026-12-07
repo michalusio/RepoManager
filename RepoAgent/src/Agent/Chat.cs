@@ -40,6 +40,7 @@ public static class ChatClientFactory
             .UseOpenTelemetry(loggerFactory, SourceName)
             .UseFunctionInvocation(loggerFactory, f => f.MaximumIterationsPerRequest = 1000)
             .Use(inner => new QueueInjectingChatClient(inner))
+            .Use(inner => new ThinkingGateChatClient(inner))
             .Use(inner => new RetryingChatClient(inner))
             .Build();
     }
@@ -183,6 +184,64 @@ public sealed class RequestLimit(int max)
     private int _used;
     public int Max { get; } = max;
     public bool TryTake() => Interlocked.Increment(ref _used) <= Max;
+}
+
+/// <summary>
+/// Per-request state of <see cref="ThinkingGateChatClient"/>: whether the previous model request of
+/// this turn was allowed to reason (the requests alternate, so the model never thinks twice in a row).
+/// </summary>
+public sealed class ThinkingGateState
+{
+    private bool _lastAllowedThinking = true; // the first request of a turn reasons
+    public bool AllowThinking()
+    {
+        var allow = !_lastAllowedThinking;
+        _lastAllowedThinking = allow;
+        return allow;
+    }
+}
+
+/// <summary>
+/// Stops the model from reasoning on two consecutive model requests of one turn: the requests alternate
+/// thinking / no-thinking. When a request is gated off, reasoning is removed and provider-native
+/// "no thinking" flags are set (Z.AI "thinking.type=disabled", OpenRouter "reasoning.exclude=true"),
+/// so models that ignore Microsoft.Extensions.AI's ReasoningOptions are covered too.
+/// The state is handed in per call via <see cref="StateKey"/> in ChatOptions.AdditionalProperties.
+/// </summary>
+public sealed class ThinkingGateChatClient(IChatClient inner) : DelegatingChatClient(inner)
+{
+    public const string StateKey = "repoindexer.thinkinggate";
+
+    public override Task<ChatResponse> GetResponseAsync(
+        IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        options = Gate(options);
+        return base.GetResponseAsync(messages, options, cancellationToken);
+    }
+
+    public override IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
+        IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        options = Gate(options);
+        return base.GetStreamingResponseAsync(messages, options, cancellationToken);
+    }
+
+    /// <summary>Alternates per turn: after a request that reasoned, the next one is sent with thinking off.</summary>
+    private static ChatOptions? Gate(ChatOptions? options)
+    {
+        if (options?.AdditionalProperties is not { } props || !props.TryGetValue(StateKey, out var s) || s is not ThinkingGateState state)
+            return options;
+        options = options.Clone();
+        props = options.AdditionalProperties!;
+        props.Remove(StateKey); // don't leak our private key to the provider
+        if (!state.AllowThinking())
+        {
+            options.Reasoning = new ReasoningOptions { Effort = ReasoningEffort.None };
+            props["reasoning"] = new System.Text.Json.Nodes.JsonObject { ["exclude"] = true };          // OpenRouter
+            props["thinking"] = new System.Text.Json.Nodes.JsonObject { ["type"] = "disabled" };        // Z.AI
+        }
+        return options;
+    }
 }
 
 /// <summary>Thrown before the model request that would exceed the cap; the history up to then is complete (tool results included).</summary>

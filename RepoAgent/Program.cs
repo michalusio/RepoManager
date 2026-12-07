@@ -8,6 +8,7 @@ builder.Configuration.AddUserSecrets<Program>(optional: false, reloadOnChange: f
 builder.WebHost.UseStaticWebAssets(); // framework files (blazor.web.js) also outside the Development environment
 
 builder.Services.Configure<AgentOptions>(builder.Configuration.GetSection("Agent"));
+builder.Services.AddMemoryCache();
 builder.Services.AddRazorComponents().AddInteractiveServerComponents();
 builder.Services.AddSingleton<AgentConfig>();
 builder.Services.AddSingleton<TokenCounter>();

@@ -66,7 +66,14 @@ public sealed class AgentConfig(IHostEnvironment env, Microsoft.Extensions.Optio
     }
 
     public string SystemPrompt { get; set; } = "";
-    public Effort Effort { get; set; } = Effort.Default;
+
+    private Effort _effort = Effort.Default;
+    /// <summary>Reasoning effort. Persisted on change (like <see cref="Model"/>) so the next run's own settings reload sees it.</summary>
+    public Effort Effort
+    {
+        get => _effort;
+        set { _effort = value; Save(); Changed?.Invoke(); }
+    }
 
     private string? _model;
     /// <summary>Model selected in the Prompt tab; null = the default from appsettings (Agent:Chat:Model).</summary>
@@ -126,7 +133,7 @@ public sealed class AgentConfig(IHostEnvironment env, Microsoft.Extensions.Optio
             if (File.Exists(_path) && JsonSerializer.Deserialize<Persisted>(File.ReadAllText(_path)) is { } p)
             {
                 SystemPrompt = p.SystemPrompt;
-                Effort = p.Effort;
+                _effort = p.Effort; // field: loading must not re-save or raise Changed
                 _model = p.Model;
                 _builtInModes = p.BuiltInModes ?? [];
                 WorkingDirectory = p.WorkingDirectory is { } d && Directory.Exists(d) ? d : null;

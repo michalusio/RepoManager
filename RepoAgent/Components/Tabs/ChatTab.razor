@@ -1,6 +1,8 @@
 @inject AgentConfig Config
+@inject ChatHost Host
 @implements IDisposable
 @inject IJSRuntime JS
+@inject IMemoryCache Cache
 @inject TokenCounter Tok
 @inject Microsoft.Extensions.Options.IOptions<RepoAgent.Configuration.AgentOptions> Options
 
@@ -24,6 +26,10 @@
                 else if (m.Kind == "text")
                 {
                     @((MarkupString)Md(m.Text))
+                }
+                else if (m.Kind == "thinking")
+                {
+                    <details><summary>Thinking (@Fmt(ThinkingTokens(m.Text)) tokens)</summary><pre>@m.Text</pre></details>
                 }
                 else
                 {
@@ -72,6 +78,12 @@
         <span>Project @Fmt(u.Project)</span>
         <span>Messages @Fmt(u.Messages)</span>
         <b class="@(u.Percent >= 90 ? "err" : "")">Total @Fmt(u.Total) / @Fmt(u.Max) (@u.Percent.ToString("0.#")%)</b>
+        @if (Info.ParentId is null)
+        {
+            <span class="grp" title="Sessions sharing a group can Broadcast to each other">
+                Group <input placeholder="(none)" value="@(Info.Group ?? "")" @onchange="e => SetGroup(e.Value?.ToString())" />
+            </span>
+        }
     </div>
     <div class="bar">
         <textarea rows="2" @bind="_input" @bind:event="oninput" @onkeydown="OnKey" placeholder="@(busy || snap.Pending ? "Agent is busy: your message will be queued" : "Message (Enter to send, Shift+Enter for newline)")"></textarea>
@@ -146,6 +158,9 @@
         Info.Send(text);
     }
 
+    // Group membership is stored by the host (persisted in its chat index); changing it adds/removes the Broadcast tool.
+    private void SetGroup(string? group) => Host.SetGroup(Info.Id, group);
+
     private void OnKey(KeyboardEventArgs e)
     {
         if (e.Key == "Enter" && !e.ShiftKey) Send();
@@ -159,6 +174,14 @@
 
     // Exact when tokenizer.json loads, otherwise ~4 characters per token.
     private int Tokens(string? s) => Tok.Count(s);
+
+    // Thinking counts never change once the text is final, but renders repeat often: memoize per text and let old turns expire.
+    private int ThinkingTokens(string text) =>
+        Cache.GetOrCreate(text, e =>
+        {
+            e.SlidingExpiration = TimeSpan.FromMinutes(10);
+            return Tokens(text);
+        });
 
     private static string Fmt(int n) => n >= 1_000_000 ? $"{n / 1_000_000.0:0.#}M" : n >= 1000 ? $"{n / 1000.0:0.#}k" : n.ToString();
 

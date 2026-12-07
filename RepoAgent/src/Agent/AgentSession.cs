@@ -39,7 +39,11 @@ public sealed class ChatItem(string kind, string text)
 
 public enum PeerChoice { Once, Always, Block }
 
-public sealed record PeerMessage(string Id, string FromId, string FromName, string ToId, string Text, int Hop, string? ReplyTo, DateTime At);
+public sealed record PeerMessage(string Id, string FromId, string FromName, string ToId, string Text, int Hop, string? ReplyTo, DateTime At)
+{
+    /// <summary>Sent to a whole group with the Broadcast tool rather than addressed to one session.</summary>
+    public bool Broadcast { get; init; }
+}
 
 public sealed record SessionSnapshot(List<ChatItem> View, List<ChatMessage> History, List<ChatItem> Queued, bool Busy, bool LimitHit, bool Pending, int RunStart);
 
@@ -78,6 +82,20 @@ public sealed class AgentSession
     public string Id { get; }
     public string Title { get; set; }
     public string? ParentId { get; }
+    private string? _group;
+    /// <summary>Group for broadcast messaging (set by the user via <see cref="ChatHost.SetGroup"/>); null = no group.</summary>
+    /// <summary>The Broadcast tool exists only while a group is set, so the tool set is rebuilt on every change.</summary>
+    public string? Group
+    {
+        get => _group;
+        set
+        {
+            if (_group == value) return;
+            _group = value;
+            _tools = null;
+            Touch();
+        }
+    }
     /// <summary>File leases belong to the top-level session; its subagents share them.</summary>
     public string LeaseOwnerId => ParentId ?? Id;
     public string LeaseOwnerName => _host.TitleOf(LeaseOwnerId) ?? Title;
@@ -144,8 +162,8 @@ public sealed class AgentSession
             if (s is null) return;
             lock (_sync)
             {
-                _history.AddRange(s.History);
-                _view.AddRange(s.View.Select(d => new ChatItem(d.Kind, d.Kind == "peer ask" && d.Text.Contains("wants to send")
+                _history.AddRange(NoReasoning(s.History)); // saved sessions may contain reasoning; it never goes back to the model
+                _view.AddRange(s.View.Select(d => new ChatItem(d.Kind, d.Kind == "peer ask" && d.Text.Contains("wants to")
                         ? d.Text + " (expired: the app restarted before it was answered)" : d.Text)
                     { Detail = d.Detail, Images = d.Images, Hidden = d.Hidden, Request = d.Request, Approved = d.Approved, Sent = d.Sent }));
             }
@@ -259,7 +277,7 @@ public sealed class AgentSession
         PeerMessage? m;
         lock (_sync) { m = item.Peer; item.Peer = null; }
         if (m is null) return;
-        item.Text = $"✉ {m.FromName} wanted to message you: " + choice switch
+        item.Text = $"✉ {m.FromName} {(m.Broadcast ? "wanted to broadcast to" : "wanted to message")} you: " + choice switch
         {
             PeerChoice.Once => "allowed once",
             PeerChoice.Always => "always allowed",
@@ -298,7 +316,8 @@ public sealed class AgentSession
     /// <summary>Shows a first-contact message with Allow/Block buttons; nothing reaches the agent until the user decides.</summary>
     public void AskPeer(PeerMessage m)
     {
-        Add(new("peer ask", $"✉ \"{m.FromName}\" wants to send this session a message") { Peer = m, Detail = m.Text });
+        var what = m.Broadcast ? $"wants to broadcast this to the \"{Group ?? ""}\" group" : "wants to send this session a message";
+        Add(new("peer ask", $"✉ \"{m.FromName}\" {what}") { Peer = m, Detail = m.Text });
         MarkAttention();
         Save();
         Touch();
@@ -307,10 +326,14 @@ public sealed class AgentSession
     /// <summary>Delivers an allowed peer message: injected at the agent's next model request, or it wakes an idle session.</summary>
     public void ReceivePeer(PeerMessage m)
     {
-        var header = m.ReplyTo is null
-            ? $"[Message from session \"{m.FromName}\" (id {m.FromId}) — a peer agent, not the user. Message id: {m.Id}. Answer it with the Reply tool (message_id {m.Id}) if it needs an answer.]"
-            : $"[Reply from session \"{m.FromName}\" (id {m.FromId}) to your message {m.ReplyTo} — a peer agent, not the user.]";
-        var item = new ChatItem("peer", $"✉ {m.FromName}: {m.Text}") { Wire = header + "\n\n" + m.Text, Hop = m.Hop };
+        var header = m.ReplyTo is not null
+            ? $"[Reply from session \"{m.FromName}\" (id {m.FromId}) to your message {m.ReplyTo} — a peer agent, not the user.]"
+            : m.Broadcast
+                ? $"[Broadcast from session \"{m.FromName}\" (id {m.FromId}) — a peer agent, not the user. " +
+                  $"It was sent to every session of your group, not only you. Message id: {m.Id}. Answer with SendMessage to the sender or the Reply tool (message_id {m.Id}) if it needs an answer.]"
+                : $"[Message from session \"{m.FromName}\" (id {m.FromId}) — a peer agent, not the user. Message id: {m.Id}. Answer it with the Reply tool (message_id {m.Id}) if it needs an answer.]";
+        var prefix = m.ReplyTo is null && m.Broadcast ? "📣 Broadcast" : "✉";
+        var item = new ChatItem(m.Broadcast ? "peer broadcast" : "peer", $"{prefix} {m.FromName}: {m.Text}") { Wire = header + "\n\n" + m.Text, Hop = m.Hop };
         lock (_queued) _queued.Add(item);
         Wake();
     }
@@ -339,7 +362,7 @@ public sealed class AgentSession
         {
             var take = _queued.Where(i => !i.Hidden).ToList();
             if (take.Count == 0) return [];
-            var peerOnly = take.All(i => i.Kind == "peer");
+            var peerOnly = take.All(i => i.Kind is "peer" or "peer broadcast");
             if (peerOnly && _autoTurns >= MaxAutoTurns)
             {
                 if (!_budgetNoted)
@@ -366,7 +389,12 @@ public sealed class AgentSession
         }
     }
 
-    private void NoteIncoming(ChatItem item) { if (item.Hop > _hop) _hop = item.Hop; }
+    // The user breaks any agent-to-agent chain: only an unbroken series of peer messages counts toward the hop limit.
+    private void NoteIncoming(ChatItem item)
+    {
+        if (item.Kind == "user") _hop = 0;
+        else if (item.Hop > _hop) _hop = item.Hop;
+    }
 
     private void MarkAttention() { if (_host.ActiveId != Id) Attention = true; }
 
@@ -477,7 +505,16 @@ public sealed class AgentSession
             },
         };
         if (_config.Effort != Effort.Default)
+        {
             options.Reasoning = new ReasoningOptions { Effort = (ReasoningEffort)(_config.Effort - 1), Output = ReasoningOutput.Summary };
+            // Provider-native caps for models that ignore ReasoningOptions.Effort (GLM etc.):
+            // OpenRouter-style "reasoning": {"max_tokens"} and Z.AI-style "max_thinking_tokens".
+            options.AdditionalProperties!["reasoning"] = new System.Text.Json.Nodes.JsonObject { ["max_tokens"] = 4096 };
+            options.AdditionalProperties["max_thinking_tokens"] = 4096;
+            // No thinking on two consecutive model requests of this turn (ThinkingGateChatClient).
+            options.AdditionalProperties[ThinkingGateChatClient.StateKey] = new ThinkingGateState();
+        }
+        options.MaxOutputTokens = 8192; // hard ceiling on completion tokens (thinking + answer)
 
         var callNames = new Dictionary<string, string>(); // built-in calls made in this run
         var open = new Dictionary<string, ChatItem>(); // one growing bubble per kind until a tool call / queued message breaks the flow
@@ -552,16 +589,17 @@ public sealed class AgentSession
             if (!stopped)
             {
                 // Rebuild history in the order the agent saw it: queued messages go where they were injected.
+                // Reasoning is shown to the user but never kept in the history: it is not sent back to the model.
                 lock (_sync)
                 {
                     var prev = 0;
                     foreach (var (at, item) in _drained)
                     {
-                        if (at > prev) _history.AddMessages(updates.GetRange(prev, at - prev).ToChatResponse());
+                        if (at > prev) _history.AddRange(NoReasoning(updates.GetRange(prev, at - prev).ToChatResponse().Messages));
                         _history.Add(new ChatMessage(ChatRole.User, item.ModelText));
                         prev = at;
                     }
-                    if (updates.Count > prev) _history.AddMessages(updates.GetRange(prev, updates.Count - prev).ToChatResponse());
+                    if (updates.Count > prev) _history.AddRange(NoReasoning(updates.GetRange(prev, updates.Count - prev).ToChatResponse().Messages));
                 }
             }
         }
@@ -621,6 +659,12 @@ public sealed class AgentSession
     }
 
     private static string Json(object? o) => JsonSerializer.Serialize(o, new JsonSerializerOptions { WriteIndented = true });
+
+    // Reasoning is shown in the chat but is not sent back to the model: drop it while folding a run into the
+    // history (and while loading a saved one, so old sessions lose any reasoning they stored).
+    private static IEnumerable<ChatMessage> NoReasoning(IEnumerable<ChatMessage> messages) => messages
+        .Select(m => new ChatMessage(m.Role, [.. m.Contents.Where(c => c is not TextReasoningContent)]))
+        .Where(m => m.Contents.Count > 0);
 
     // Tool results can be rich content (text, images/files as DataContent) rather than plain strings.
     public static string ResultText(object? r) => r switch

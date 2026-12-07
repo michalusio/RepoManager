@@ -423,3 +423,25 @@ pre.diff span {
     .m.peer.ask {
         border-left-style: dashed
     }
+
+    /* Broadcasts to a whole group: same family, louder border and a full-width dotted edge */
+    .m.peer.broadcast {
+        background: #33261c;
+        border-left: 3px solid #d89a1f;
+        border-bottom: 1px dotted #d89a1f
+    }
+
+.m.peer.broadcast.queued {
+    border-left-style: dashed
+}
+
+/* Group picker in the stats row */
+.stats .grp {
+    margin-left: auto
+}
+
+    .stats .grp input {
+        width: 110px;
+        font-size: 11px;
+        padding: 1px 4px
+    }

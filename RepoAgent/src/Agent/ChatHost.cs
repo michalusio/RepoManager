@@ -12,14 +12,14 @@ namespace RepoAgent.Agent;
 /// </summary>
 public sealed class ChatHost(AgentConfig config, IChatClient client, IOptions<RepoAgent.Configuration.AgentOptions> options)
 {
-    private const int MaxHop = 6;               // depth of a back-and-forth chain started by one user message
+    private const int MaxHop = 10;               // depth of an unbroken agent-to-agent chain: any user message restarts the count
     private const int MaxMessageChars = 8000;
     private const int MaxWaitSeconds = 600;
 
     private static readonly string Root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RepoAgent");
     private static readonly string Dir = Path.Combine(Root, "chats");
 
-    private sealed record ChatDto(string Id, string Title, string? ParentId);
+    private sealed record ChatDto(string Id, string Title, string? ParentId, string? Group = null);
 
     private readonly object _lock = new();
     private readonly List<AgentSession> _chats = [];
@@ -41,7 +41,8 @@ public sealed class ChatHost(AgentConfig config, IChatClient client, IOptions<Re
 
     private static string NewId() => Guid.NewGuid().ToString("N")[..8];
 
-    private AgentSession Create(string id, string title, string? parentId) => new(id, title, parentId, this, config, client, options);
+    private AgentSession Create(string id, string title, string? parentId, string? group = null) =>
+        new(id, title, parentId, this, config, client, options) { Group = group };
 
     public void Init()
     {
@@ -63,7 +64,7 @@ public sealed class ChatHost(AgentConfig config, IChatClient client, IOptions<Re
             if (File.Exists(index))
             {
                 var loaded = (JsonSerializer.Deserialize<List<ChatDto>>(File.ReadAllText(index)) ?? [])
-                    .Select(c => Create(c.Id, c.Title, c.ParentId)).ToList();
+                    .Select(c => Create(c.Id, c.Title, c.ParentId, c.Group)).ToList();
                 foreach (var s in loaded) s.Load();
                 lock (_lock) _chats.AddRange(loaded);
             }
@@ -108,6 +109,19 @@ public sealed class ChatHost(AgentConfig config, IChatClient client, IOptions<Re
         lock (_lock) s = _chats.FirstOrDefault(c => c.Id == id && c.ParentId is null);
         if (s is null) return;
         s.Title = UniqueName(name, id);
+        SaveIndex();
+        Changed?.Invoke();
+    }
+
+    /// <summary>Puts a session in a group (name is trimmed and truncated; empty = no group) so it can broadcast to its peers.</summary>
+    public void SetGroup(string id, string? group)
+    {
+        group = group?.Trim();
+        if (group?.Length > 40) group = group[..40];
+        AgentSession? s;
+        lock (_lock) s = _chats.FirstOrDefault(c => c.Id == id && c.ParentId is null);
+        if (s is null) return;
+        s.Group = string.IsNullOrEmpty(group) ? null : group;
         SaveIndex();
         Changed?.Invoke();
     }
@@ -159,32 +173,44 @@ public sealed class ChatHost(AgentConfig config, IChatClient client, IOptions<Re
         {
             Directory.CreateDirectory(Dir);
             File.WriteAllText(Path.Combine(Dir, "index.json"),
-                JsonSerializer.Serialize(Chats.Select(c => new ChatDto(c.Id, c.Title, c.ParentId)).ToList()));
+                JsonSerializer.Serialize(Chats.Select(c => new ChatDto(c.Id, c.Title, c.ParentId, c.Group)).ToList()));
         }
         catch { /* best-effort */ }
     }
 
     // ================================================================ messaging between sessions
 
-    /// <summary>The functions behind a top-level session's own built-in tools (see <see cref="BuiltInTools.ForSession"/>).</summary>
-    public IReadOnlyDictionary<string, AIFunction> SessionFunctions(AgentSession me) => new Dictionary<string, AIFunction>
+    /// <summary>
+    /// The functions behind a top-level session's own built-in tools (see <see cref="BuiltInTools.ForSession"/>).
+    /// Broadcast is only present while the session has a group; the tool set is rebuilt when that changes.
+    /// </summary>
+    public IReadOnlyDictionary<string, AIFunction> SessionFunctions(AgentSession me)
     {
-        ["Subagent"] = AIFunctionFactory.Create(
-            (string task, string? title = null, CancellationToken ct = default) =>
-                RunSubagentAsync(me.Id, string.IsNullOrWhiteSpace(title) ? "Subagent" : title.Trim(), task, ct),
-            "Subagent",
-            "Delegate a self-contained task to a subagent. It runs in its own chat tab with the same tools and a fresh context, " +
-            "and this call returns its final answer. Give it all the context it needs in 'task'; 'title' is a short tab label."),
-        ["ListSessions"] = AIFunctionFactory.Create(() => ListSessions(me), "ListSessions",
-            "Lists the other sessions (separate agents with their own conversations) you can message: name, id, status and what they last said."),
-        ["SendMessage"] = AIFunctionFactory.Create((string to, string text, int wait_seconds = 0, CancellationToken ct = default) => SendMessageAsync(me, to, text, wait_seconds, ct),
-            "SendMessage",
-            "Sends a message to another session (by name or id). It is delivered when that session is ready; an idle session is woken up. " +
-            "With wait_seconds > 0 this call waits for its reply (max 600); otherwise any reply arrives later as a message in your conversation. " +
-            "The user may have to approve the first message between two sessions."),
-        ["Reply"] = AIFunctionFactory.Create((string message_id, string text) => Reply(me, message_id, text), "Reply",
-            "Answers a message you received from another session. message_id is the id shown in the message header."),
-    };
+        var f = new Dictionary<string, AIFunction>
+        {
+            ["Subagent"] = AIFunctionFactory.Create(
+                (string task, string? title = null, CancellationToken ct = default) =>
+                    RunSubagentAsync(me.Id, string.IsNullOrWhiteSpace(title) ? "Subagent" : title.Trim(), task, ct),
+                "Subagent",
+                "Delegate a self-contained task to a subagent. It runs in its own chat tab with the same tools and a fresh context, " +
+                "and this call returns its final answer. Give it all the context it needs in 'task'; 'title' is a short tab label."),
+            ["ListSessions"] = AIFunctionFactory.Create(() => ListSessions(me), "ListSessions",
+                "Lists the other sessions (separate agents with their own conversations) you can message: name, id, group, status and what they last said."),
+            ["SendMessage"] = AIFunctionFactory.Create((string to, string text, int wait_seconds = 0, CancellationToken ct = default) => SendMessageAsync(me, to, text, wait_seconds, ct),
+                "SendMessage",
+                "Sends a message to another session (by name or id). It is delivered when that session is ready; an idle session is woken up. " +
+                "With wait_seconds > 0 this call waits for its reply (max 600); otherwise any reply arrives later as a message in your conversation. " +
+                "The user may have to approve the first message between two sessions."),
+            ["Reply"] = AIFunctionFactory.Create((string message_id, string text) => Reply(me, message_id, text), "Reply",
+                "Answers a message you received from another session. message_id is the id shown in the message header."),
+        };
+        if (me.Group is not null)
+            f["Broadcast"] = AIFunctionFactory.Create((string text) => Broadcast(me, text), "Broadcast",
+                $"Sends a message to every other session of your group \"{me.Group}\" at once. Receivers see it marked as a broadcast; " +
+                "they can answer with SendMessage or Reply. Use it for announcements and coordination, not for one-to-one work. " +
+                "The user may still have to approve first contact to individual sessions.");
+        return f;
+    }
 
     public string? TitleOf(string id) { lock (_lock) return _chats.FirstOrDefault(c => c.Id == id)?.Title; }
 
@@ -198,9 +224,39 @@ public sealed class ChatHost(AgentConfig config, IChatClient client, IOptions<Re
             var last = s.Snapshot().History.LastOrDefault(m => m.Role == ChatRole.Assistant && m.Text.Length > 0)?.Text ?? "";
             last = last.ReplaceLineEndings(" ");
             if (last.Length > 100) last = last[..100] + "…";
-            sb.AppendLine($"- \"{s.Title}\" (id {s.Id}){(s == me ? " [you]" : "")}: {s.Status}" + (last.Length > 0 ? $"; last said: {last}" : ""));
+            sb.AppendLine($"- \"{s.Title}\" (id {s.Id}){(s.Group is { } g ? $" [group: {g}]" : "")}{(s == me ? " [you]" : "")}: {s.Status}" + (last.Length > 0 ? $"; last said: {last}" : ""));
         }
         return sb.Length == 0 ? "(no sessions)" : sb.ToString().TrimEnd();
+    }
+
+    /// <summary>Sends one message to every other session of the sender's group. First-contact approval applies per recipient, like SendMessage.</summary>
+    private string Broadcast(AgentSession from, string text)
+    {
+        if (from.Group is not { } group) return "Error: your session has no group. Ask the user to assign one in the tab's group picker before broadcasting.";
+        if (string.IsNullOrWhiteSpace(text)) return "Error: the message is empty.";
+        if (text.Length > MaxMessageChars) return $"Error: the message is too long (max {MaxMessageChars} characters).";
+        text = RedactingAIFunction.Redact(text); // secrets never travel between sessions
+        var hop = from.CurrentHop + 1;
+        if (hop > MaxHop) return "Error: this conversation between sessions has gone on long enough (depth limit). Stop messaging and report to the user.";
+
+        List<AgentSession> targets;
+        lock (_lock) targets = [.. _chats.Where(c => c.ParentId is null && c != from && string.Equals(c.Group, group, StringComparison.OrdinalIgnoreCase))];
+        if (targets.Count == 0) return $"Error: no other session is in group \"{group}\". Use ListSessions to see who is there.";
+
+        var delivered = new List<string>();
+        var held = new List<string>();
+        foreach (var target in targets)
+        {
+            var m = new PeerMessage(NewId(), from.Id, from.Title, target.Id, text, hop, null, DateTime.UtcNow) { Broadcast = true };
+            _messages[m.Id] = m;
+            if (Deliver(m, target)) held.Add(target.Title); else delivered.Add(target.Title);
+        }
+        var names = delivered.Count > 0 ? string.Join(", ", delivered.Select(t => $"\"{t}\"")) : "";
+        var note = "";
+        if (held.Count > 0)
+            note = $"; the user must approve first contact before it reaches {string.Join(", ", held.Select(t => $"\"{t}\""))}";
+        return $"Broadcast to group \"{group}\" delivered to {targets.Count} session(s)" +
+               (names.Length > 0 ? $": {names}" : "") + note + ". Any answers arrive as messages in your conversation.";
     }
 
     private async Task<string> SendMessageAsync(AgentSession from, string to, string text, int wait, CancellationToken ct)

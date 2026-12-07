@@ -25,7 +25,7 @@
                 else
                 {
                     <button class="tab @(chat.ParentId is null ? "" : "sub") @(_tab == chat.Id ? "active" : "")"
-                            title="@(chat.ParentId is not null ? "Subagent" : chat.WaitingOn is { } w ? $"Waiting for a reply from {w}" : "Double-click to rename")"
+                            title="@TabTitle(chat)"
                             @onclick="() => Tab = chat.Id" @ondblclick="() => StartRename(chat)">@(chat.ParentId is null ? "" : "↳ ")@chat.Title@if (chat.Busy) {<span class="spin" title="@(chat.WaitingOn is { } w2 ? $"Waiting for a reply from {w2}" : "Working")"></span>}</button>
                 }
                 <button class="tab-close" disabled="@chat.Busy" title="Close" @onclick="() => CloseChat(chat.Id)">×</button>
@@ -59,6 +59,15 @@
     }
 
     private string Hidden(string tab) => _tab == tab ? "" : "hidden";
+
+    // Tooltip of a chat tab: its state, plus the broadcast group when it has one.
+    private static string TabTitle(AgentSession chat)
+    {
+        var s = chat.ParentId is not null ? "Subagent"
+            : chat.WaitingOn is { } w ? $"Waiting for a reply from {w}"
+            : "Double-click to rename";
+        return chat.Group is { } g ? $"{s} · group: {g}" : s;
+    }
 
     protected override Task OnInitializedAsync()
     {
