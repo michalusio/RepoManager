@@ -95,11 +95,10 @@ public class ReasoningTests
             view.Where(i => i.Kind is "thinking" or "text" or "tool call").Select(i => i.Kind));
     }
 
-    // Documented intent (ChatTab: "reasoning is not sent back to the model", and the test plan) is asserted
-    // below. Fixed: the run folds its updates into the history with reasoning stripped (NoReasoning in
-    // AgentSession), both mid-run and when restoring a saved session.
+    // Reasoning is kept in the history: the model sees its own thinking again on the next turn
+    // (AgentSession no longer strips it, neither mid-run nor when restoring a saved session).
     [Fact]
-    public void ReasoningIsNotResentToTheModelOnTheNextTurn()
+    public void ReasoningIsResentToTheModelOnTheNextTurn()
     {
         using var h = new SessionHarness();
         h.Client.Enqueue(Updates.Reasoning("secret thought"), Updates.Text("the answer"));
@@ -110,20 +109,9 @@ public class ReasoningTests
         h.Send("second turn");
         Assert.Equal(2, h.Client.Requests.Count);
 
-        // Dump of the model requests (the mock's replies were: [Reasoning "secret thought", Text "the answer"]
-        // on turn 1 and [Text "second answer"] on turn 2).
-        foreach (var (req, i) in h.Client.Requests.Select((r, i) => (r, i)))
-        {
-            Console.WriteLine($"--- model request {i + 1} ---");
-            foreach (var m in req.Messages)
-            {
-                var kinds = string.Join("+", m.Contents.Select(c => c.GetType().Name));
-                Console.WriteLine($"[{m.Role}] Text={System.Text.Json.JsonSerializer.Serialize(m.Text)} Contents: {kinds}");
-            }
-        }
-
-        foreach (var request in h.Client.Requests)
-            foreach (var message in request.Messages)
-                Assert.DoesNotContain(message.Contents, c => c is TextReasoningContent);
+        // The second request's messages contain the first turn's reasoning, so the model can
+        // continue from its own thinking.
+        Assert.Contains(h.Client.Requests[1].Messages,
+            m => m.Contents.Any(c => c is TextReasoningContent r && r.Text == "secret thought"));
     }
 }

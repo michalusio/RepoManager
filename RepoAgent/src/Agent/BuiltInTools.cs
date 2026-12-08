@@ -61,6 +61,7 @@ public sealed class BuiltInTools(AgentConfig config, IOptions<AgentOptions> opti
         new("SendMessage", ToolMode.Enabled, PeerHints, PerSession: true),
         new("Broadcast", ToolMode.Enabled, PeerHints, PerSession: true),
         new("Reply", ToolMode.Enabled, PeerHints, PerSession: true),
+        new("Plan", ToolMode.Enabled, [], PerSession: true),
     ];
 
     public static readonly string[] Names = [.. Specs.Select(s => s.Name)];
@@ -386,6 +387,15 @@ public sealed class BuiltInTools(AgentConfig config, IOptions<AgentOptions> opti
             "SendMessage" => ($"to {A("to")}", A("text")),
             "Broadcast" => ("to the session group", A("text")),
             "Reply" => ($"to message {A("message_id")}", A("text")),
+            "Plan" => (
+                (A("action") ?? "list") switch
+                {
+                    "add" => $"add: {OneLine(A("text"))}",
+                    "update" when A("id") is { } i => $"update #{i}: {OneLine(A("text"))}",
+                    "start" or "finish" or "remove" or "update" => $"{A("action")} #{A("id")}",
+                    var a => a,
+                },
+                A("text")),
             _ => ("", null),
         };
 

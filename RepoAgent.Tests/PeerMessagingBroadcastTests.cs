@@ -40,7 +40,7 @@ public class PeerMessagingBroadcastTests : IDisposable
     {
         var me = _fx.Add("Alice");
         var tools = BuiltInTools.ForSession(_fx.Tools(me));
-        Assert.Equal(new[] { "Subagent", "ListSessions", "SendMessage", "Reply" }, tools.Select(t => t.Name).ToArray());
+        Assert.Equal(new[] { "Subagent", "ListSessions", "SendMessage", "Reply", "Plan" }, tools.Select(t => t.Name).ToArray());
     }
 
     // ------------------------------------------------- error paths

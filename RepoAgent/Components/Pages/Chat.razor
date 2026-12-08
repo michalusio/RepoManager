@@ -7,40 +7,92 @@
 
 <div class="app">
     <div class="tabs">
-        @foreach (var t in new[] { "MCP", "Prompt" })
+        @if (!_split)
         {
-            var tab = t;
-            <button class="tab @(_tab == tab ? "active" : "")" @onclick="() => Tab = tab">@tab</button>
+            @foreach (var t in new[] { "MCP", "Prompt" })
+            {
+                var tab = t;
+                <button class="tab @(_tab == tab ? "active" : "")" @onclick="() => Tab = tab">@tab</button>
+            }
+            <span class="tab-sep"></span>
+            @foreach (var c in Host.Chats)
+            {
+                var chat = c;
+                <span class="tab-group @(chat.ParentId is null ? "" : "sub") @(_tab == chat.Id ? "active" : "") @(chat.Attention ? "attn" : "")">
+                    @if (_renaming == chat.Id)
+                    {
+                        <input name="@chat.Id" class="tab-rename @(chat.ParentId is null ? "" : "sub") @(_tab == chat.Id ? "active" : "")" @ref="_renameRef" value="@chat.Title" @onchange="e => Rename(chat.Id, e.Value?.ToString())"
+                               @onkeydown="OnRenameKey" @onblur="() => _renaming = null" />
+                    }
+                    else
+                    {
+                        <button class="tab @(chat.ParentId is null ? "" : "sub") @(_tab == chat.Id ? "active" : "")"
+                                title="@TabTitle(chat)"
+                                @onclick="() => Tab = chat.Id" @ondblclick="() => StartRename(chat)">
+                            @(chat.ParentId is null ? "" : "↳ ")
+                            @chat.Title
+                            @if (chat.Busy) {
+                                <span class="spin" title="@(chat.WaitingOn is { } w2 ? $"Waiting for a reply from {w2}" : "Working")"></span>
+                            } else
+                            {
+                                <span></span>
+                            }
+                        </button>
+                    }
+                    @* Broadcast group, visible in the tab header so you see at a glance which session is in which group. *@
+                    @if (chat.ParentId is null)
+                    {
+                        @if (_groupEdit == chat.Id)
+                        {
+                            <input class="tab-grp-edit" @ref="_grpRef" placeholder="(no group)" value="@(chat.Group ?? "")" @onchange="e => SetGroup(chat.Id, e.Value?.ToString())"
+                                   @onkeydown="OnGroupKey" @onblur="() => _groupEdit = null" />
+                        }
+                        else if (chat.Group is { } g)
+                        {
+                            <button class="tab-grp" style="@GrpStyle(g)" title="Broadcast group “@g”: sessions sharing a group can Broadcast to each other. Click to change."
+                                    @onclick="() => StartGroupEdit(chat)">@g</button>
+                        }
+                        else
+                        {
+                            <button class="tab-grp empty" title="No broadcast group. Click to assign one (sessions sharing a group can Broadcast to each other)."
+                                    @onclick="() => StartGroupEdit(chat)">no group</button>
+                        }
+                    }
+                    <button class="tab-close" disabled="@chat.Busy" title="Close" @onclick="() => CloseChat(chat.Id)">×</button>
+                </span>
+            }
+            <button class="tab" title="New session" @onclick="AddChat">+</button>
         }
-        <span class="tab-sep"></span>
-        @foreach (var c in Host.Chats)
+        else
         {
-            var chat = c;
-            <span class="tab-group @(chat.ParentId is null ? "" : "sub") @(_tab == chat.Id ? "active" : "") @(chat.Attention ? "attn" : "")">
-                @if (_renaming == chat.Id)
-                {
-                    <input class="tab-rename" @ref="_renameRef" value="@chat.Title" @onchange="e => Rename(chat.Id, e.Value?.ToString())"
-                           @onkeydown="OnRenameKey" @onblur="() => _renaming = null" />
-                }
-                else
-                {
-                    <button class="tab @(chat.ParentId is null ? "" : "sub") @(_tab == chat.Id ? "active" : "")"
-                            title="@TabTitle(chat)"
-                            @onclick="() => Tab = chat.Id" @ondblclick="() => StartRename(chat)">@(chat.ParentId is null ? "" : "↳ ")@chat.Title@if (chat.Busy) {<span class="spin" title="@(chat.WaitingOn is { } w2 ? $"Waiting for a reply from {w2}" : "Working")"></span>}</button>
-                }
-                <button class="tab-close" disabled="@chat.Busy" title="Close" @onclick="() => CloseChat(chat.Id)">×</button>
-            </span>
+            @* Split view: tabs stand for whole broadcast groups, not individual sessions. *@
+            @foreach (var g in Groups)
+            {
+                var grp = g;
+                <button class="tab grp-tab @(grp == NoGroup ? "empty" : "") @(_focusGroup == grp ? "active" : "") @(GrpAttn(grp) ? "attn" : "")"
+                        style="@(grp == NoGroup ? "" : GrpStyle(grp))" title="@TabTip(grp)"
+                        @onclick="() => FocusGroupTab(grp)">@grp</button>
+            }
         }
-        <button class="tab" title="New session" @onclick="AddChat">+</button>
+        <button class="tab view" title="@(_split ? "Back to one tab per session" : "Group view: one tab per broadcast group, its sessions in a grid")" @onclick="ToggleSplit">@(_split ? "↹ Sessions" : "▦ Groups")</button>
     </div>
 
-    @* All tabs stay mounted (just hidden) so chat history, scroll position and half-typed input survive tab switches. *@
+    @* All tabs stay mounted (just hidden) so chat history, scroll position and half-typed input survive tab and view switches. *@
     <div class="pane @Hidden("MCP")"><McpTab /></div>
     <div class="pane @Hidden("Prompt")"><PromptTab /></div>
     @foreach (var c in Host.Chats)
     {
-        <div class="pane @Hidden(c.Id)" @key="c.Id"><ChatTab Info="c" /></div>
+        <div class="pane @SessionHidden(c.Id)" @key="c.Id"><ChatTab Info="c" /></div>
     }
+    <div class="pane groupview @(_split ? "" : "hidden")">
+        @if (_split)
+        {
+            @foreach (var c in GroupSessions(_focusGroup))
+            {
+                <ChatTile Info="c" OnOpen="() => OpenChat(c.Id)" @key="c.Id" />
+            }
+        }
+    </div>
 </div>
 
 @code {
@@ -58,15 +110,90 @@
         }
     }
 
-    private string Hidden(string tab) => _tab == tab ? "" : "hidden";
+    // In split view no single session is "the active one"; all non-focused groups may flash for attention.
+    private string Hidden(string tab) => !_split && _tab == tab ? "" : "hidden";
+    private string SessionHidden(string id) => !_split && _tab == id ? "" : "hidden";
 
-    // Tooltip of a chat tab: its state, plus the broadcast group when it has one.
+    // Tooltip of a chat tab: its state and the broadcast group.
     private static string TabTitle(AgentSession chat)
     {
         var s = chat.ParentId is not null ? "Subagent"
             : chat.WaitingOn is { } w ? $"Waiting for a reply from {w}"
             : "Double-click to rename";
-        return chat.Group is { } g ? $"{s} · group: {g}" : s;
+        return chat.Group is { } g ? $"{s} · group: {g}" : $"{s} · no group";
+    }
+
+    // The group pill gets its own colour so sessions of one group are recognisable at a glance.
+    private static string GrpStyle(string group)
+    {
+        var h = (uint)StringComparer.OrdinalIgnoreCase.GetHashCode(group);
+        return $"--gh:{h % 360}";
+    }
+
+    private string? _groupEdit;
+    private ElementReference _grpRef;
+    private bool _focusGrp;
+
+    private void StartGroupEdit(AgentSession chat)
+    {
+        if (chat.ParentId is not null) return;
+        _groupEdit = chat.Id;
+        _focusGrp = true;
+    }
+
+    private void OnGroupKey(KeyboardEventArgs e) { if (e.Key == "Escape") _groupEdit = null; }
+
+    // Group membership is stored by the host (persisted in its chat index); changing it adds/removes the Broadcast tool.
+    private void SetGroup(string id, string? group)
+    {
+        _groupEdit = null;
+        Host.SetGroup(id, group);
+    }
+
+    // ------------------------------------------------- split (group) view
+    private bool _split;
+    private string _focusGroup = "";
+
+    // Sessions without a group get their own pseudo-group tab.
+    private const string NoGroup = "No group";
+    private static string GroupOf(AgentSession c) => c.Group ?? NoGroup;
+
+    private IEnumerable<string> Groups => Host.Chats.Where(c => c.ParentId is null).Select(GroupOf).Distinct();
+    private IEnumerable<AgentSession> GroupSessions(string grp) => Host.Chats.Where(c => c.ParentId is null && GroupOf(c) == grp);
+    private bool GrpAttn(string grp) => GroupSessions(grp).Any(c => c.Attention);
+
+    private string TabTip(string grp)
+    {
+        var names = string.Join(", ", GroupSessions(grp).Select(s => s.Title));
+        return grp == NoGroup ? $"Sessions without a broadcast group: {names}" : $"Broadcast group “{grp}”: {names}";
+    }
+
+    private void ToggleSplit()
+    {
+        _split = !_split;
+        if (_split)
+        {
+            // Open the group of the session you were looking at, so the switch keeps context.
+            var cur = Host.Chats.FirstOrDefault(c => c.Id == _tab && c.ParentId is null);
+            _focusGroup = cur is null ? Groups.FirstOrDefault() ?? "" : GroupOf(cur);
+            FocusGroupTab(_focusGroup);
+            Host.ActiveId = ""; // no single session is in view now; attention flashes on group tabs instead
+        }
+        else if (_tab is not ("MCP" or "Prompt") && Host.Chats.All(c => c.Id != _tab)) Tab = Host.Chats[0].Id;
+        else Host.ActiveId = _tab;
+    }
+
+    private void FocusGroupTab(string grp)
+    {
+        _focusGroup = grp;
+        // The group's sessions are on screen in the grid: their "needs attention" flash would only be noise.
+        foreach (var c in GroupSessions(grp)) c.Attention = false;
+    }
+
+    private void OpenChat(string id)
+    {
+        _split = false;
+        if (_tab != id) Tab = id; else Host.ActiveId = _tab;
     }
 
     protected override Task OnInitializedAsync()
@@ -79,7 +206,15 @@
 
     private void OnChanged() => _ = InvokeAsync(() =>
     {
-        if (_tab is not ("MCP" or "Prompt") && Host.Chats.All(c => c.Id != _tab)) Tab = Host.Chats[0].Id;
+        if (!_split)
+        {
+            if (_tab is not ("MCP" or "Prompt") && Host.Chats.All(c => c.Id != _tab)) Tab = Host.Chats[0].Id;
+        }
+        else
+        {
+            if (!Groups.Contains(_focusGroup)) _focusGroup = Groups.FirstOrDefault() ?? "";
+            foreach (var c in GroupSessions(_focusGroup)) c.Attention = false;
+        }
         StateHasChanged();
     });
 
@@ -107,6 +242,7 @@
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
         if (_focusRename) { _focusRename = false; await _renameRef.FocusAsync(); }
+        if (_focusGrp) { _focusGrp = false; await _grpRef.FocusAsync(); }
     }
 
     private void CloseChat(string id) => Host.Close(id);

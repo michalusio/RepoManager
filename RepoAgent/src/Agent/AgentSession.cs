@@ -130,7 +130,7 @@ public sealed class AgentSession
 
     private bool PendingNoLock => _view.Any(i => i.Request is not null && i.Approved is null);
 
-    private void Touch() => Changed?.Invoke();
+    internal void Touch() => Changed?.Invoke(); // also lets ChatHost redraw sessions whose shared plan changed
 
     public SessionSnapshot Snapshot()
     {
@@ -162,7 +162,7 @@ public sealed class AgentSession
             if (s is null) return;
             lock (_sync)
             {
-                _history.AddRange(NoReasoning(s.History)); // saved sessions may contain reasoning; it never goes back to the model
+                _history.AddRange(s.History);
                 _view.AddRange(s.View.Select(d => new ChatItem(d.Kind, d.Kind == "peer ask" && d.Text.Contains("wants to")
                         ? d.Text + " (expired: the app restarted before it was answered)" : d.Text)
                     { Detail = d.Detail, Images = d.Images, Hidden = d.Hidden, Request = d.Request, Approved = d.Approved, Sent = d.Sent }));
@@ -511,8 +511,6 @@ public sealed class AgentSession
             // OpenRouter-style "reasoning": {"max_tokens"} and Z.AI-style "max_thinking_tokens".
             options.AdditionalProperties!["reasoning"] = new System.Text.Json.Nodes.JsonObject { ["max_tokens"] = 4096 };
             options.AdditionalProperties["max_thinking_tokens"] = 4096;
-            // No thinking on two consecutive model requests of this turn (ThinkingGateChatClient).
-            options.AdditionalProperties[ThinkingGateChatClient.StateKey] = new ThinkingGateState();
         }
         options.MaxOutputTokens = 8192; // hard ceiling on completion tokens (thinking + answer)
 
@@ -589,17 +587,17 @@ public sealed class AgentSession
             if (!stopped)
             {
                 // Rebuild history in the order the agent saw it: queued messages go where they were injected.
-                // Reasoning is shown to the user but never kept in the history: it is not sent back to the model.
+                // Reasoning stays in the history so the model sees its own thinking on the next turn.
                 lock (_sync)
                 {
                     var prev = 0;
                     foreach (var (at, item) in _drained)
                     {
-                        if (at > prev) _history.AddRange(NoReasoning(updates.GetRange(prev, at - prev).ToChatResponse().Messages));
+                        if (at > prev) _history.AddRange(updates.GetRange(prev, at - prev).ToChatResponse().Messages);
                         _history.Add(new ChatMessage(ChatRole.User, item.ModelText));
                         prev = at;
                     }
-                    if (updates.Count > prev) _history.AddRange(NoReasoning(updates.GetRange(prev, updates.Count - prev).ToChatResponse().Messages));
+                    if (updates.Count > prev) _history.AddRange(updates.GetRange(prev, updates.Count - prev).ToChatResponse().Messages);
                 }
             }
         }
@@ -659,12 +657,6 @@ public sealed class AgentSession
     }
 
     private static string Json(object? o) => JsonSerializer.Serialize(o, new JsonSerializerOptions { WriteIndented = true });
-
-    // Reasoning is shown in the chat but is not sent back to the model: drop it while folding a run into the
-    // history (and while loading a saved one, so old sessions lose any reasoning they stored).
-    private static IEnumerable<ChatMessage> NoReasoning(IEnumerable<ChatMessage> messages) => messages
-        .Select(m => new ChatMessage(m.Role, [.. m.Contents.Where(c => c is not TextReasoningContent)]))
-        .Where(m => m.Contents.Count > 0);
 
     // Tool results can be rich content (text, images/files as DataContent) rather than plain strings.
     public static string ResultText(object? r) => r switch

@@ -8,7 +8,7 @@
 
 @{ var snap = Info.Snapshot(); var busy = snap.Busy; }
 <div class="chat">
-    <div class="log" id="log-@Info.Id">
+    <div class="log" id="log-@Log">
         @foreach (var m in snap.View.Where(x => !x.Hidden))
         {
             <div class="m @m.Kind">
@@ -70,6 +70,18 @@
         {
             <div class="m @q.Kind queued">@q.Text <small>(queued, sent when the agent is ready)</small></div>
         }
+        @* The work plan shared with the session's group (or its own private plan); hidden while it is still empty. *@
+        @if (Host.PlanFor(Info).Items is { Count: > 0 } plan)
+        {
+            <details class="plan"><summary>Plan (@plan.Count(p => p.Status == PlanItemStatus.Done)/@plan.Count done)</summary>
+                <ul class="plan-items">
+                    @foreach (var p in plan)
+                    {
+                        <li class="@p.Status.ToString().ToLowerInvariant()"><span class="plan-mark">@(p.Status switch { PlanItemStatus.Done => "✓", PlanItemStatus.Active => "▸", _ => "○" })</span> <span>#@p.Id</span> @p.Text</li>
+                    }
+                </ul>
+            </details>
+        }
     </div>
     @{ var u = Usage(snap); }
     <div class="stats" title="@(Tok.IsExact ? "Counted with the model tokenizer: " + Tok.Source + "" : "Estimate (about 4 characters per token): " + Tok.Error)">
@@ -78,12 +90,6 @@
         <span>Project @Fmt(u.Project)</span>
         <span>Messages @Fmt(u.Messages)</span>
         <b class="@(u.Percent >= 90 ? "err" : "")">Total @Fmt(u.Total) / @Fmt(u.Max) (@u.Percent.ToString("0.#")%)</b>
-        @if (Info.ParentId is null)
-        {
-            <span class="grp" title="Sessions sharing a group can Broadcast to each other">
-                Group <input placeholder="(none)" value="@(Info.Group ?? "")" @onchange="e => SetGroup(e.Value?.ToString())" />
-            </span>
-        }
     </div>
     <div class="bar">
         <textarea rows="2" @bind="_input" @bind:event="oninput" @onkeydown="OnKey" placeholder="@(busy || snap.Pending ? "Agent is busy: your message will be queued" : "Message (Enter to send, Shift+Enter for newline)")"></textarea>
@@ -103,6 +109,11 @@
 @code {
     [Parameter, EditorRequired] public AgentSession Info { get; set; } = null!;
 
+    /// <summary>DOM id suffix for the log element; set when the same session is rendered in more than one place (e.g. a grid tile).</summary>
+    [Parameter] public string? LogId { get; set; }
+
+    private string Log => LogId ?? Info.Id;
+
     private string _input = "";
 
     protected override void OnInitialized() => Info.Changed += OnChanged;
@@ -115,7 +126,7 @@
         StateHasChanged();
         try
         {
-            await JS.InvokeVoidAsync("eval", $"var l=document.getElementById('log-{Info.Id}');if(l&&l.scrollHeight-l.scrollTop-l.clientHeight<60)l.scrollTop=l.scrollHeight");
+            await JS.InvokeVoidAsync("eval", $"var l=document.getElementById('log-{Log}');if(l&&l.scrollHeight-l.scrollTop-l.clientHeight<60)l.scrollTop=l.scrollHeight");
         }
         catch { /* circuit gone */ }
     });
@@ -157,9 +168,6 @@
         _input = "";
         Info.Send(text);
     }
-
-    // Group membership is stored by the host (persisted in its chat index); changing it adds/removes the Broadcast tool.
-    private void SetGroup(string? group) => Host.SetGroup(Info.Id, group);
 
     private void OnKey(KeyboardEventArgs e)
     {

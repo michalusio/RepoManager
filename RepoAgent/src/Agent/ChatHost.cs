@@ -203,6 +203,12 @@ public sealed class ChatHost(AgentConfig config, IChatClient client, IOptions<Re
                 "The user may have to approve the first message between two sessions."),
             ["Reply"] = AIFunctionFactory.Create((string message_id, string text) => Reply(me, message_id, text), "Reply",
                 "Answers a message you received from another session. message_id is the id shown in the message header."),
+            ["Plan"] = AIFunctionFactory.Create((string? action = null, string? text = null, int? id = null) => PlanFor(me).Run(action, text, id), "Plan",
+                "Reads or updates this session's shared work plan: the same plan object is shared with your broadcast group peers (or is " +
+                "your own private plan if you have no group), and every member sees the current state. Actions: list (also the default), " +
+                "add(text), start(id), finish(id), update(id, text), remove(id). Items are Pending/Active/Done. " +
+                "Keep the plan current as work progresses: add items when a task splits into steps, start the one you work on, " +
+                "finish items when done, update or remove stale ones."),
         };
         if (me.Group is not null)
             f["Broadcast"] = AIFunctionFactory.Create((string text) => Broadcast(me, text), "Broadcast",
@@ -211,6 +217,25 @@ public sealed class ChatHost(AgentConfig config, IChatClient client, IOptions<Re
                 "The user may still have to approve first contact to individual sessions.");
         return f;
     }
+
+    // One shared work plan per broadcast group; group-less sessions get their own private plan. In-memory only.
+    private readonly ConcurrentDictionary<string, WorkPlan> _plans = new(StringComparer.OrdinalIgnoreCase);
+
+    private string PlanKey(AgentSession s) => s.Group ?? "session:" + s.Id;
+
+    /// <summary>The plan shared by every session of <paramref name="me"/>'s group (its own private plan without a group).</summary>
+    public WorkPlan PlanFor(AgentSession me) =>
+        _plans.GetOrAdd(PlanKey(me), key =>
+        {
+            var p = new WorkPlan();
+            // A change from any member redraws every member's view of the same plan.
+            p.Changed += () =>
+            {
+                foreach (var c in Chats.Where(c => c.ParentId is null && string.Equals(PlanKey(c), key, StringComparison.OrdinalIgnoreCase))) c.Touch();
+                NotifyChanged();
+            };
+            return p;
+        });
 
     public string? TitleOf(string id) { lock (_lock) return _chats.FirstOrDefault(c => c.Id == id)?.Title; }
 

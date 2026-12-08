@@ -1,0 +1,161 @@
+@inject ChatHost Host
+@implements IDisposable
+@inject IJSRuntime JS
+
+@* Compact chat tile for the split/group view: recent messages, quick input bar, click "full view" for the whole chat. *@
+@{ var snap = Info.Snapshot(); var busy = snap.Busy; }
+<div class="tile @(Info.Attention ? "attn" : "")">
+    <div class="tile-head">
+        @if (_rename)
+        {
+            <input class="tile-rename" @ref="_ref" value="@Info.Title" @onchange="e => Rename(e.Value?.ToString())" @onkeydown="OnRenameKey" @onblur="() => _rename = false" />
+        }
+        else
+        {
+            <span class="tile-title" title="@(Info.Title) — double-click to rename" @ondblclick="StartRename">@Info.Title</span>
+            @if (Info.Busy) { <span class="spin" title="@(Info.WaitingOn is { } w ? $"Waiting for a reply from {w}" : "Working")"></span> }
+            @if (snap.Pending) { <span class="tile-flag" title="This session is waiting for your decision">approve?</span> }
+            @if (_grpEdit)
+            {
+                <input class="tile-grp-edit" @ref="_grpRef" placeholder="(no group)" value="@(Info.Group ?? "")" @onchange="e => SetGroup(e.Value?.ToString())" @onkeydown="OnGroupKey" @onblur="() => _grpEdit = false" />
+            }
+            else
+            {
+                <button class="tab-grp @(Info.Group is null ? "empty" : "")" style="@(Info.Group is { } g ? GrpStyle(g) : "")"
+                        title="@(Info.Group is { } gg ? $"Broadcast group “{gg}”" : "No broadcast group") — click to change. Sessions sharing a group can Broadcast to each other."
+                        @onclick="StartGroupEdit">@(Info.Group ?? "no group")</button>
+            }
+            <span class="tile-actions">
+                <button class="tile-btn" title="Open this session in its own tab" @onclick="OnOpen">full view</button>
+                <button class="tile-btn" title="Close this session" disabled="@Info.Busy" @onclick="() => Host.Close(Info.Id)">×</button>
+            </span>
+        }
+    </div>
+    <div class="tile-log" id="tile-log-@Info.Id">
+        @foreach (var m in snap.View.Where(x => !x.Hidden).TakeLast(TileItems))
+        {
+            <div class="m @m.Kind">
+                @if (m.Detail is not null)
+                {
+                    <details open="@((m.Request is not null && m.Approved is null) || m.Peer is not null)"><summary>@m.Text</summary><pre>@m.Detail</pre></details>
+                }
+                else if (m.Kind == "text")
+                {
+                    @((MarkupString)Md(m.Text))
+                }
+                else if (m.Kind == "thinking")
+                {
+                    <details><summary>Thinking</summary><pre>@m.Text</pre></details>
+                }
+                else
+                {
+                    @m.Text
+                }
+                @if (m.Images is not null)
+                {
+                    @foreach (var img in m.Images) { <img src="@img" /> }
+                }
+                @if (m.Peer is not null)
+                {
+                    <div class="row" style="margin-top:6px">
+                        <button style="flex:0;white-space:nowrap" @onclick="() => Info.DecidePeer(m, PeerChoice.Once)">Allow once</button>
+                        <button style="flex:0;white-space:nowrap" @onclick="() => Info.DecidePeer(m, PeerChoice.Always)">Always allow</button>
+                        <button style="flex:0;background:#8a3a3a" @onclick="() => Info.DecidePeer(m, PeerChoice.Block)">Block</button>
+                    </div>
+                }
+                @if (m.Request is not null && m.Approved is null)
+                {
+                    <div class="row" style="margin-top:6px">
+                        <button style="flex:0" @onclick="() => Info.Decide(m, true)">Approve</button>
+                        <button style="flex:0;background:#8a3a3a" @onclick="() => Info.Decide(m, false)">Deny</button>
+                    </div>
+                }
+            </div>
+        }
+    </div>
+    @if (Host.PlanFor(Info).Items is { Count: > 0 } plan)
+    {
+        <details class="plan"><summary>Plan (@plan.Count(p => p.Status == PlanItemStatus.Done)/@plan.Count done)</summary>
+            <ul class="plan-items">
+                @foreach (var p in plan)
+                {
+                    <li class="@p.Status.ToString().ToLowerInvariant()"><span class="plan-mark">@(p.Status switch { PlanItemStatus.Done => "✓", PlanItemStatus.Active => "▸", _ => "○" })</span> <span>#@p.Id</span> @p.Text</li>
+                }
+            </ul>
+        </details>
+    }
+    <div class="tile-bar">
+        <textarea rows="2" @bind="_input" @bind:event="oninput" @onkeydown="OnKey" placeholder="@(busy || snap.Pending ? "Agent is busy: your message will be queued" : "Message (Enter to send, Shift+Enter for newline)")"></textarea>
+        <button @onclick="Send">@(busy || snap.Pending ? "Queue" : "Send")</button>
+        @if (busy)
+        {
+            <button style="flex:0;background:#8a3a3a" @onclick="Info.Stop">Stop</button>
+        }
+        else if (snap.LimitHit)
+        {
+            <button style="flex:0" @onclick="Info.Continue" title="Let the agent keep going for another turn's worth of requests">Continue</button>
+        }
+    </div>
+</div>
+
+@code {
+    [Parameter, EditorRequired] public AgentSession Info { get; set; } = null!;
+    [Parameter] public EventCallback OnOpen { get; set; }
+
+    private const int TileItems = 50;
+    private string _input = "";
+    private bool _rename, _grpEdit, _focus, _focusGrp;
+    private ElementReference _ref, _grpRef;
+
+    protected override void OnInitialized() => Info.Changed += OnChanged;
+
+    public void Dispose() => Info.Changed -= OnChanged;
+
+    private void OnChanged() => _ = InvokeAsync(async () =>
+    {
+        StateHasChanged();
+        try
+        {
+            await JS.InvokeVoidAsync("eval", $"var l=document.getElementById('tile-log-{Info.Id}');if(l&&l.scrollHeight-l.scrollTop-l.clientHeight<60)l.scrollTop=l.scrollHeight");
+        }
+        catch { /* circuit gone */ }
+    });
+
+    private void Send()
+    {
+        var text = _input.Trim();
+        if (text.Length == 0) return;
+        _input = "";
+        Info.Send(text);
+    }
+
+    private void OnKey(KeyboardEventArgs e) { if (e.Key == "Enter" && !e.ShiftKey) Send(); }
+
+    private void StartRename() { _rename = true; _focus = true; }
+    private void OnRenameKey(KeyboardEventArgs e) { if (e.Key == "Escape") _rename = false; }
+    private void Rename(string? name) { _rename = false; if (name is not null) Host.Rename(Info.Id, name); }
+
+    // Group membership is stored by the host; changing it adds/removes the Broadcast tool and moves the tile between group tabs.
+    private void StartGroupEdit() { _grpEdit = true; _focusGrp = true; }
+    private void OnGroupKey(KeyboardEventArgs e) { if (e.Key == "Escape") _grpEdit = false; }
+    private void SetGroup(string? group) { _grpEdit = false; Host.SetGroup(Info.Id, group); }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (_focus) { _focus = false; await _ref.FocusAsync(); }
+        if (_focusGrp) { _focusGrp = false; await _grpRef.FocusAsync(); }
+    }
+
+    private static string GrpStyle(string group)
+    {
+        var h = (uint)StringComparer.OrdinalIgnoreCase.GetHashCode(group);
+        return $"--gh:{h % 360}";
+    }
+
+    private static readonly Markdig.MarkdownPipeline MdPipeline = Markdig.MarkdownExtensions.DisableHtml(Markdig.MarkdownExtensions.UseAdvancedExtensions(new Markdig.MarkdownPipelineBuilder())).Build();
+
+    // Raw HTML from the model is escaped (DisableHtml); script-capable link targets are neutralised as well.
+    private static string Md(string text) =>
+        System.Text.RegularExpressions.Regex.Replace(Markdig.Markdown.ToHtml(text, MdPipeline),
+            @"(href|src)=""\s*(javascript|vbscript):[^""]*""", "$1=\"#\"", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+}

@@ -12,6 +12,10 @@ body {
     color: #ddd;
 }
 
+* {
+    scrollbar-width: thin;
+}
+
 /* Shell + tabs */
 .app {
     display: flex;
@@ -30,7 +34,9 @@ body {
     background: transparent;
     color: #aaa;
     border-radius: 6px 6px 0 0;
-    padding: 8px 20px
+    padding: 8px 20px;
+    border: 1px solid rgba(127, 127, 127, 0.5);
+    border-bottom: unset;
 }
 
     .tab.active {
@@ -375,12 +381,16 @@ details > pre {
     border-radius: 4px
 }
 
-/* Activity spinner on working tabs */
-.spin {
+.tab-group button.tab span {
     display: inline-block;
     width: 10px;
     height: 10px;
     margin-left: 6px;
+}
+
+/* Activity spinner on working tabs */
+.spin {
+    
     border: 2px solid currentColor;
     border-top-color: transparent;
     border-radius: 50%;
@@ -410,9 +420,17 @@ pre.diff span {
     pre.diff span.ctx { color: #888 }
 
 .tab-rename {
-    width: 140px;
-    margin: 2px 4px 0
+    color: #aaa;
+    border-radius: 6px 0 0 0;
+    padding: 8px 20px;
+    border: 1px solid rgba(127, 127, 127, 0.5);
+    border-bottom: unset;
+    field-sizing: content;
 }
+    .tab-rename.active {
+        background: #3a7bd5;
+        color: #fff
+    }
 
 /* Messages from other sessions */
 .m.peer {
@@ -435,13 +453,178 @@ pre.diff span {
     border-left-style: dashed
 }
 
-/* Group picker in the stats row */
-.stats .grp {
-    margin-left: auto
+/* Broadcast group pill in the tab header: coloured by group name so group mates match at a glance */
+.tab-grp {
+    background: hsl(var(--gh, 210) 45% 30%);
+    color: hsl(var(--gh, 210) 60% 85%);
+    border-radius: 0;
+    padding: 8px 8px;
+    font-size: 11px;
+    max-width: 90px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap
 }
 
-    .stats .grp input {
-        width: 110px;
-        font-size: 11px;
-        padding: 1px 4px
+    .tab-grp.empty {
+        background: transparent;
+        color: #666;
+        border: 1px dashed #444;
+        border-bottom: none
+    }
+
+    .tab-group.active .tab-grp:not(.empty) {
+        background: hsl(var(--gh, 210) 45% 22%);
+        color: hsl(var(--gh, 210) 70% 90%)
+    }
+
+.tab-grp-edit {
+    width: 80px;
+    margin: 2px;
+    border-radius: 4px;
+    padding: 0 4px;
+    font-size: 11px
+}
+
+/* Split (group) view: the far-right view toggle and one tab per broadcast group */
+.tab.view {
+    margin-left: auto;
+    background: #333
+}
+
+.grp-tab {
+    font-size: 12px;
+    padding: 8px 14px;
+    background: hsl(var(--gh, 210) 40% 24%);
+    color: hsl(var(--gh, 210) 65% 82%);
+    border: 1px solid rgba(127,127,127,.4);
+    border-bottom: unset;
+    max-width: 220px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap
+}
+
+    .grp-tab.empty {
+        background: transparent;
+        color: #777;
+        border: 1px dashed #444
+    }
+
+    .grp-tab.active {
+        background: hsl(var(--gh, 210) 45% 34%);
+        color: #fff
+    }
+
+    .grp-tab.empty.active {
+        background: #3a3a3a;
+        color: #ddd
+    }
+
+/* Grid of session tiles for the focused group */
+.groupview {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(max(calc(25% - 5px), 360px), max(calc(50% - 5px), 500px)));
+    grid-auto-rows: minmax(500px, auto);
+    gap: 10px;
+    padding: 10px;
+    align-content: start;
+    overflow: auto
+}
+
+.tile {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    max-height: 72vh;
+    border: 1px solid #3a3a3a;
+    border-radius: 8px;
+    background: #252525;
+    overflow: hidden
+}
+
+    .tile.attn {
+        animation: flash 1s ease-in-out infinite
+    }
+
+.tile-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 8px;
+    background: #2e2e2e;
+    border-bottom: 1px solid #3a3a3a;
+    font-size: 12px
+}
+
+.tile-title {
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap
+}
+
+.tile-flag {
+    color: #e8b93a;
+    white-space: nowrap
+}
+
+.tile-head .tab-grp {
+    padding: 2px 8px;
+    border-radius: 4px;
+    font-size: 11px;
+    max-width: 110px
+}
+
+.tile-grp-edit {
+    width: 90px;
+    margin: 0;
+    padding: 1px 4px;
+    font-size: 11px
+}
+
+.tile-actions {
+    margin-left: auto;
+    display: flex;
+    gap: 4px
+}
+
+.tile-btn {
+    padding: 2px 8px;
+    font-size: 11px;
+    background: #3a3a3a
+}
+
+.tile-rename {
+    width: 120px;
+    margin: 0;
+    font-size: 12px
+}
+
+.tile-log {
+    flex: 1;
+    min-height: 120px;
+    overflow: auto;
+    padding: 8px;
+    font-size: 12px
+}
+
+    .tile-log .m {
+        max-width: none
+    }
+
+    .tile-log img {
+        max-width: 100%
+    }
+
+.tile-bar {
+    display: flex;
+    gap: 6px;
+    padding: 8px;
+    border-top: 1px solid #3a3a3a
+}
+
+    .tile-bar textarea {
+        flex: 1;
+        resize: none
     }
