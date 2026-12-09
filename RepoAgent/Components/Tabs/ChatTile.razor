@@ -39,7 +39,7 @@
                 {
                     <details open="@((m.Request is not null && m.Approved is null) || m.Peer is not null)"><summary>@m.Text</summary><pre>@m.Detail</pre></details>
                 }
-                else if (m.Kind == "text")
+                else if (m.Kind == "text" || m.Kind == "user")
                 {
                     @((MarkupString)Md(m.Text))
                 }

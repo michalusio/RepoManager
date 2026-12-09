@@ -12,12 +12,14 @@ using RepoAgent.Configuration;
 
 namespace RepoAgent.Agent;
 
+using RepoAgent.Shared.Jev;
+
 /// <summary>
 /// Tools the agent always has, as plain AIFunctions with capitalised names (so they are distinct from MCP tools).
 /// File tools are confined to the agent's working directory. Edit and Write refuse to touch an existing file unless the
 /// agent has Read its current content (tracked by content hash, so a change made after the Read invalidates it).
 /// </summary>
-public sealed class BuiltInTools(AgentConfig config, IOptions<AgentOptions> options)
+public sealed class BuiltInTools(AgentConfig config, IOptions<AgentOptions> options, RepoAgent.Shared.Jev.JevDecider? jev = null)
 {
     /// <summary>A built-in tool packaged with its default approval mode and the lines it adds to the system prompt.</summary>
     public sealed record BuiltInTool(string Name, ToolMode DefaultMode, AIFunction Function, IReadOnlyList<string> Instructions);
@@ -40,7 +42,7 @@ public sealed class BuiltInTools(AgentConfig config, IOptions<AgentOptions> opti
     private static readonly string[] RunHints =
     [
         OperatingSystem.IsWindows()
-            ? "- Run executes through cmd.exe on Windows: use cmd syntax (or call powershell -Command yourself); no bash-isms like $VAR, export or heredocs."
+            ? "- Run executes through PowerShell on Windows (PowerShell 7/pwsh when installed, otherwise Windows PowerShell): use PowerShell syntax; no bash-isms like $VAR, export or heredocs."
             : "- Run executes through sh.",
         "- Run has no stdin: never start interactive programs, and pass non-interactive flags. Use it for builds, tests, git and other tools you have no dedicated tool for.",
         "- A Run that prints nothing for a while is killed. For a quiet, long build or test run raise idle_timeout_seconds instead of retrying. " +
@@ -84,6 +86,17 @@ public sealed class BuiltInTools(AgentConfig config, IOptions<AgentOptions> opti
             AIFunctionFactory.Create(typeof(BuiltInTools).GetMethod(s.Name)!, this, new AIFunctionFactoryOptions { Name = s.Name }), s.Instructions))];
 
     private static readonly bool Win = OperatingSystem.IsWindows();
+
+    // Prefer PowerShell 7 (pwsh) when it is installed; fall back to Windows PowerShell.
+    private static readonly string Shell = ResolveShell();
+    private static string ResolveShell()
+    {
+        if (!Win) return "/bin/sh";
+        var pwsh = Environment.GetEnvironmentVariable("PATH")?.Split(Path.PathSeparator)
+            .Select(dir => Path.Combine(dir.Trim().Trim('"'), "pwsh.exe"))
+            .FirstOrDefault(File.Exists);
+        return pwsh ?? "powershell.exe";
+    }
     private static readonly StringComparison PathCmp = Win ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
     private const int MaxFileBytes = 10_000_000;
     private const int MaxReadChars = 60_000;
@@ -236,9 +249,11 @@ public sealed class BuiltInTools(AgentConfig config, IOptions<AgentOptions> opti
         [Description("Replace every occurrence instead of requiring a unique match.")] bool replace_all = false)
     {
         if (!TryFile(path, out var full, out var err)) return err;
+        if (AllowlistDenied(config.WriteAllowlist, full, "the Write/Edit allowlist", out var denied)) return denied;
         if (old_string.Length == 0) return "Error: old_string is empty (use Write to create a file).";
         if (old_string == new_string) return "Error: old_string and new_string are identical.";
         if (Lease(full, out var note) is { } busy) return busy;
+        if (ScreenChange(Rel(full), old_string, new_string) is { } screened) return screened;
 
         var bytes = File.ReadAllBytes(full);
         if (RequireFresh(full, bytes) is { } stale) return stale;
@@ -270,8 +285,10 @@ public sealed class BuiltInTools(AgentConfig config, IOptions<AgentOptions> opti
     {
         if (!Resolve(path, out var full, out var err)) return err;
         if (SensitiveReason(full) is { } why) return why;
+        if (AllowlistDenied(config.WriteAllowlist, full, "the Write/Edit allowlist", out var denied)) return denied;
         if (Directory.Exists(full)) return "Error: that path is a directory.";
         if (Lease(full, out var note) is { } busy) return busy;
+        if (ScreenChange(Rel(full), null, content) is { } screened) return screened;
 
         var bom = false;
         var existed = File.Exists(full);
@@ -288,7 +305,35 @@ public sealed class BuiltInTools(AgentConfig config, IOptions<AgentOptions> opti
 
     // ---------------------------------------------------------------- Run
 
-    [Description("Runs a shell command in the working directory (cmd.exe on Windows, sh elsewhere) and returns its combined output and exit code. " +
+    // JEV screening of free-running file changes (Edit/Write in Enabled mode), like the Run check below.
+    // "risky" refuses the change; "review" sends it back to asking the user. Null = model off or no answer.
+    private string? ScreenChange(string path, string? old, string @new)
+    {
+        if (jev is not { IsEnabled: true }) return null;
+        // Only the mode the user trusts to run unattended is screened: in Ask mode they see every change anyway.
+        var mode = old is null ? "Write" : "Edit";
+        if (config.BuiltInMode(mode) != ToolMode.Enabled) return null;
+
+        var change = old is null ? @new : $"--- old\n{old}\n+++ new\n{@new}";
+        var verdict = jev.ScreenFileChange(path, change);
+        if (verdict is not { } v) return null;
+        return v.Classification switch
+        {
+            "risky" => "Error: a safety check judged this change risky (disabling protections, tampering with " +
+                       "credentials or other irreversible effects). Ask the user to approve it explicitly: they can " +
+                       $"set the {mode} tool to \"Ask\" mode for this change. If the check was wrong, say so and " +
+                       "let the user decide." + $"\n[JEV: {v.Classification}" + (v.Score is { } s ? $", risk {s:0.000}" : "") + "]",
+            "review" => "The safety check is unsure about this change (uncertainty band); it needs the user's approval. " +
+                        $"Ask the user to approve it explicitly: they can set the {mode} tool to \"Ask\" mode for this " +
+                        "change. If that is wrong, say so and let the user decide." +
+                        $"\n[JEV: {v.Classification}" + (v.Score is { } s ? $", risk {s:0.000}" : "") + "]",
+            _ => null,
+        };
+    }
+
+    // The JEV model gets the final say only when the user has let Run run freely (mode Enabled): a verdict of
+    // "unsafe" demotes that one call back to asking. Calls already gated by the user's approval are not screened.
+    [Description("Runs a shell command in the working directory (PowerShell on Windows, sh elsewhere) and returns its combined output and exit code. " +
                  "No stdin is available. The call is abandoned if it prints nothing for the idle timeout.")]
     public async Task<string> Run(
         [Description("The command line.")] string command,
@@ -296,6 +341,31 @@ public sealed class BuiltInTools(AgentConfig config, IOptions<AgentOptions> opti
         CancellationToken cancellationToken = default)
     {
         if (config.WorkingDirectory is not { } wd) return NoWorkingDirectory;
+
+        // JEV screening of free-running commands: the user approved the tool as a whole, so this is the only
+        // judgment between the agent and the shell. Failures of the Lancet model let the call through as before.
+        // "risky" commands are refused outright; "review" (uncertainty band) goes back to asking the user.
+        var verdictNote = "";
+        if (jev is { IsEnabled: true } && config.BuiltInMode("Run") == ToolMode.Enabled)
+        {
+            var verdict = await jev.ScreenCommandAsync(command, Win ? "powershell" : "bash", cancellationToken);
+            if (verdict is { } v)
+            {
+                verdictNote = $"[JEV: {v.Classification}" +
+                    (v.Score is { } s ? $", risk {s:0.000}" : "") +
+                    (string.IsNullOrEmpty(v.Reason) ? "" : $", {v.Reason}") + "]";
+                if (v.Classification is "risky" or "review")
+                    return (v.Classification == "risky"
+                        ? "Error: a safety check judged this command risky (publishing, system changes, deletion " +
+                          "outside the repo or other irreversible effects). Ask the user to approve it explicitly: " +
+                          "they can set the Run tool to \"Ask\" mode for this call. If the check was wrong, say so " +
+                          "and let the user decide."
+                        : "The safety check is unsure about this command (uncertainty band); it needs the user's approval. " +
+                          "Ask the user to approve it explicitly: they can set the Run tool to \"Ask\" mode for this call. " +
+                          "If that is wrong, say so and let the user decide.")
+                        + "\n" + verdictNote;
+            }
+        }
         var chat = options.Value.Chat;
         var idle = Math.Max(0, idle_timeout_seconds ?? chat.ToolIdleTimeoutSeconds);
         var max = chat.ToolMaxTimeoutSeconds;
@@ -310,7 +380,7 @@ public sealed class BuiltInTools(AgentConfig config, IOptions<AgentOptions> opti
             UseShellExecute = false,
             CreateNoWindow = true,
         };
-        if (Win) { psi.FileName = "cmd.exe"; psi.Arguments = $"/d /s /c \"{command}\""; }
+        if (Win) { psi.FileName = Shell; psi.Arguments = $"-NoProfile -NonInteractive -Command \"{command}\""; }
         else { psi.FileName = "/bin/sh"; psi.ArgumentList.Add("-c"); psi.ArgumentList.Add(command); }
 
         using var p = new Process { StartInfo = psi };
@@ -354,6 +424,8 @@ public sealed class BuiltInTools(AgentConfig config, IOptions<AgentOptions> opti
         lock (output) text = output.ToString().TrimEnd();
         if (text.Length > 30_000) text = text[..8_000] + $"\n… [{text.Length - 28_000:N0} characters omitted] …\n" + text[^20_000..];
         var tail = abandoned is null ? $"[exit code {p.ExitCode}]" : $"[the command {abandoned} and was killed; it may have partly completed]";
+        tail += $" [shell: {Shell}]";
+        if (verdictNote.Length > 0) tail += " " + verdictNote;
         return text.Length == 0 ? tail : text + "\n" + tail;
     }
 
@@ -424,6 +496,7 @@ public sealed class BuiltInTools(AgentConfig config, IOptions<AgentOptions> opti
     {
         if (!Resolve(path, out full, out error)) return false;
         if (SensitiveReason(full) is { } why) { error = why; return false; }
+        if (AllowlistDenied(config.ReadAllowlist, full, "the Read allowlist", out error)) return false;
         if (Directory.Exists(full)) { error = "Error: that path is a directory (use Glob)."; return false; }
         if (!File.Exists(full)) { error = $"Error: file not found: {path}"; return false; }
         if (new FileInfo(full).Length > MaxFileBytes) { error = "Error: the file is too large."; return false; }
@@ -445,9 +518,22 @@ public sealed class BuiltInTools(AgentConfig config, IOptions<AgentOptions> opti
 
     private static bool IsSensitive(string path) => SensitiveReason(path) is not null;
 
-    // Secrets and git internals are off limits for every file tool, so they can't be read into the conversation or overwritten.
-    private static string? SensitiveReason(string path)
+    /// <summary>True when an allowlist is set and the path matches none of its glob patterns. Empty list allows everything.</summary>
+    private bool AllowlistDenied(IReadOnlyList<string> patterns, string full, string label, out string error)
     {
+        error = "";
+        if (patterns.Count == 0) return false;
+        var rel = Rel(full); // '/'-separated, relative to the working directory
+        var matcher = new Matcher(PathCmp);
+        foreach (var p in patterns) matcher.AddInclude(p.Replace('\\', '/'));
+        if (matcher.Match(rel).HasMatches) return false;
+        error = $"Error: the Write/Edit allowlist does not cover the path (patterns: {string.Join(", ", patterns)}). Ask the user to extend the allowlist if this is intentional."
+            .Replace("the Write/Edit allowlist", label, StringComparison.Ordinal);
+        return true;
+    }
+
+    // Secrets and git internals are off limits for every file tool, so they can't be read into the conversation or overwritten.
+    private static string? SensitiveReason(string path)    {
         var segments = path.Split('/', '\\');
         var name = segments[^1];
         var blocked =

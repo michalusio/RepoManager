@@ -136,6 +136,12 @@ body {
 .user {
     background: #2b4a6f;
     justify-self: end;
+    white-space: unset;
+}
+
+.user > p {
+    white-space: pre-wrap;
+    margin: 0;
 }
 
 .text {
@@ -628,3 +634,7 @@ pre.diff span {
         flex: 1;
         resize: none
     }
+
+.plan-items li::marker {
+    display: none;
+}

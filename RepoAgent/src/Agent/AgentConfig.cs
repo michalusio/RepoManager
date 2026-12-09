@@ -42,25 +42,54 @@ public sealed class McpConnection
 /// Agent settings shared by the whole app (single-user tool): system prompt, effort and MCP servers, persisted to
 /// agent-settings.json, plus the live MCP connections.
 /// </summary>
-public sealed class AgentConfig(IHostEnvironment env, Microsoft.Extensions.Options.IOptions<RepoAgent.Configuration.AgentOptions> options) : IAsyncDisposable
+public sealed class AgentConfig(IHostEnvironment env, Microsoft.Extensions.Options.IOptions<RepoAgent.Configuration.AgentOptions> options,
+    RepoAgent.Shared.Jev.JevDecider? jev = null) : IAsyncDisposable
 {
-    private sealed record Persisted(string SystemPrompt, Effort Effort, List<McpServerConfig> Servers, string? WorkingDirectory = null, Dictionary<string, ToolMode>? BuiltInModes = null, string? Model = null);
+    private sealed record Persisted(string SystemPrompt, Effort Effort, List<McpServerConfig> Servers, string? WorkingDirectory = null, Dictionary<string, ToolMode>? BuiltInModes = null, string? Model = null, List<string>? ReadAllowlist = null, List<string>? WriteAllowlist = null);
 
     private readonly string _path = Path.Combine(env.ContentRootPath, "agent-settings.json");
     private readonly List<McpConnection> _connections = [];
     private readonly SemaphoreSlim _gate = new(1, 1);
     private bool _loaded;
     private Dictionary<string, ToolMode> _builtInModes = [];
+    private List<string> _readAllowlist = [];
+    private List<string> _writeAllowlist = [];
+    private readonly RepoAgent.Shared.Jev.JevDecider? _jev = jev;
     private BuiltInTools? _builtIn;
 
+    /// <summary>The JEV command-risk classifier (Lancet subprocess), when configured (null = off). Used to screen Run commands.</summary>
+    public RepoAgent.Shared.Jev.JevDecider? Jev => _jev;
+
     /// <summary>Tools the agent always has (Read, Glob, Grep, Edit, Write, Run).</summary>
-    public BuiltInTools BuiltIn => _builtIn ??= new(this, options);
+    public BuiltInTools BuiltIn => _builtIn ??= new(this, options, _jev);
 
     public ToolMode BuiltInMode(string name) => _builtInModes.TryGetValue(name, out var m) ? m : BuiltInTools.DefaultMode(name);
 
     public void SetBuiltInMode(string name, ToolMode mode)
     {
         _builtInModes[name] = mode;
+        Save();
+        Changed?.Invoke();
+    }
+
+    /// <summary>Glob patterns the Read tool may touch; empty means everything is allowed (default).</summary>
+    public IReadOnlyList<string> ReadAllowlist => _readAllowlist;
+
+    /// <summary>Glob patterns the Write and Edit tools may touch; empty means everything is allowed (default).</summary>
+    public IReadOnlyList<string> WriteAllowlist => _writeAllowlist;
+
+    /// <summary>Sets the Read allowlist (glob patterns, matched against '/'-separated paths relative to the working directory).</summary>
+    public void SetReadAllowlist(IEnumerable<string> patterns)
+    {
+        _readAllowlist = [.. patterns];
+        Save();
+        Changed?.Invoke();
+    }
+
+    /// <summary>Sets the Write/Edit allowlist (glob patterns, matched against '/'-separated paths relative to the working directory).</summary>
+    public void SetWriteAllowlist(IEnumerable<string> patterns)
+    {
+        _writeAllowlist = [.. patterns];
         Save();
         Changed?.Invoke();
     }
@@ -136,6 +165,8 @@ public sealed class AgentConfig(IHostEnvironment env, Microsoft.Extensions.Optio
                 _effort = p.Effort; // field: loading must not re-save or raise Changed
                 _model = p.Model;
                 _builtInModes = p.BuiltInModes ?? [];
+                _readAllowlist = p.ReadAllowlist ?? [];
+                _writeAllowlist = p.WriteAllowlist ?? [];
                 WorkingDirectory = p.WorkingDirectory is { } d && Directory.Exists(d) ? d : null;
                 foreach (var s in p.Servers) _connections.Add(await ConnectAsync(s, WorkingDirectory));
             }
@@ -145,7 +176,7 @@ public sealed class AgentConfig(IHostEnvironment env, Microsoft.Extensions.Optio
     }
 
     public void Save() => File.WriteAllText(_path, JsonSerializer.Serialize(
-        new Persisted(SystemPrompt, Effort, _connections.Select(c => c.Config).ToList(), WorkingDirectory, _builtInModes, _model),
+        new Persisted(SystemPrompt, Effort, _connections.Select(c => c.Config).ToList(), WorkingDirectory, _builtInModes, _model, _readAllowlist, _writeAllowlist),
         new JsonSerializerOptions { WriteIndented = true }));
 
     public async Task AddServerAsync(McpServerConfig config)
@@ -249,6 +280,7 @@ public sealed class AgentConfig(IHostEnvironment env, Microsoft.Extensions.Optio
                     idle > 0 ? TimeSpan.FromSeconds(idle) : Timeout.InfiniteTimeSpan,
                     max > 0 ? TimeSpan.FromSeconds(max) : Timeout.InfiniteTimeSpan)
                 : x.Tool;
+            if (Jev is { IsEnabled: true }) f = new ScreeningAIFunction(f, Jev); // flagged results carry a data-not-instructions note
             return x.Mode == ToolMode.Ask ? new ApprovalRequiredAIFunction(f) : (AITool)f;
         })
         .ToList();

@@ -20,4 +20,8 @@
     <PackageReference Include="OpenAI" Version="2.15.0" />
   </ItemGroup>
 
+  <ItemGroup>
+    <ProjectReference Include="..\RepoAgent.Shared\RepoAgent.Shared.csproj" />
+  </ItemGroup>
+
 </Project>

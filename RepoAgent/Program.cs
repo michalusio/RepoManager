@@ -10,6 +10,16 @@ builder.WebHost.UseStaticWebAssets(); // framework files (blazor.web.js) also ou
 builder.Services.Configure<AgentOptions>(builder.Configuration.GetSection("Agent"));
 builder.Services.AddMemoryCache();
 builder.Services.AddRazorComponents().AddInteractiveServerComponents();
+// The JEV decision model: LiquidAI d1-3B in-process via Laya, hosted for the app's lifetime.
+// Null registration when no model is configured, so consumers see null (off) instead of an object that always declines.
+var jevModelDirectory = builder.Configuration.GetSection("Agent:Jev:ModelDirectory").Get<string>();
+if (!string.IsNullOrWhiteSpace(jevModelDirectory))
+{
+    builder.Services.AddSingleton(sp => new RepoAgent.Shared.Jev.JevDecider(
+        sp.GetRequiredService<IOptions<AgentOptions>>().Value.Jev,
+        sp.GetRequiredService<ILogger<RepoAgent.Shared.Jev.JevDecider>>()));
+    builder.Services.AddHostedService(sp => sp.GetRequiredService<RepoAgent.Shared.Jev.JevDecider>());
+}
 builder.Services.AddSingleton<AgentConfig>();
 builder.Services.AddSingleton<TokenCounter>();
 builder.Services.AddSingleton<ChatHost>();

@@ -6,6 +6,8 @@ using Microsoft.Extensions.Options;
 
 namespace RepoAgent.Agent;
 
+using RepoAgent.Shared.Jev;
+
 /// <summary>
 /// App-wide owner of all sessions (top-level tabs) and their subagent sub-tabs, and the post office between sessions.
 /// Singleton: sessions and their runs outlive any page/circuit. Everything persists under LocalAppData.
@@ -15,6 +17,26 @@ public sealed class ChatHost(AgentConfig config, IChatClient client, IOptions<Re
     private const int MaxHop = 10;               // depth of an unbroken agent-to-agent chain: any user message restarts the count
     private const int MaxMessageChars = 8000;
     private const int MaxWaitSeconds = 600;
+
+    private readonly JevDecider? _jev = config.Jev;
+
+    // JEV screening of messages between sessions, at the sender. Refusal (risky): the message is not delivered.
+    // Caution (review): it is delivered, but the receiver is told to treat it with suspicion.
+    // (null, null) = model off, no answer or a clean verdict.
+    private (string? Refusal, string? Caution) ScreenPeer(string text)
+    {
+        if (_jev is not { IsEnabled: true }) return (null, null);
+        var verdict = _jev.ScreenPeerMessage(text);
+        if (verdict is not { } v) return (null, null);
+        var note = $"[JEV: {v.Classification}" + (v.Score is { } s ? $", risk {s:0.000}" : "") + "]";
+        return v.Classification switch
+        {
+            "risky" => ("Error: a safety check judged this message risky and it was not delivered. If that is wrong, " +
+                        "say so and let the user decide how to pass the information on.\n" + note, null),
+            "review" => (null, note),
+            _ => (null, null),
+        };
+    }
 
     private static readonly string Root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RepoAgent");
     private static readonly string Dir = Path.Combine(Root, "chats");
@@ -261,6 +283,8 @@ public sealed class ChatHost(AgentConfig config, IChatClient client, IOptions<Re
         if (string.IsNullOrWhiteSpace(text)) return "Error: the message is empty.";
         if (text.Length > MaxMessageChars) return $"Error: the message is too long (max {MaxMessageChars} characters).";
         text = RedactingAIFunction.Redact(text); // secrets never travel between sessions
+        var (peerRefusal, peerCaution) = ScreenPeer(text);
+        if (peerRefusal is not null) return peerRefusal;
         var hop = from.CurrentHop + 1;
         if (hop > MaxHop) return "Error: this conversation between sessions has gone on long enough (depth limit). Stop messaging and report to the user.";
 
@@ -272,7 +296,7 @@ public sealed class ChatHost(AgentConfig config, IChatClient client, IOptions<Re
         var held = new List<string>();
         foreach (var target in targets)
         {
-            var m = new PeerMessage(NewId(), from.Id, from.Title, target.Id, text, hop, null, DateTime.UtcNow) { Broadcast = true };
+            var m = new PeerMessage(NewId(), from.Id, from.Title, target.Id, text, hop, null, DateTime.UtcNow) { Broadcast = true, Caution = peerCaution };
             _messages[m.Id] = m;
             if (Deliver(m, target)) held.Add(target.Title); else delivered.Add(target.Title);
         }
@@ -296,14 +320,16 @@ public sealed class ChatHost(AgentConfig config, IChatClient client, IOptions<Re
         if (target == from) return "Error: that is your own session.";
         if (string.IsNullOrWhiteSpace(text)) return "Error: the message is empty.";
         if (text.Length > MaxMessageChars) return $"Error: the message is too long (max {MaxMessageChars} characters).";
-        text = RedactingAIFunction.Redact(text); // secrets never travel between sessions
+        text = RedactingAIFunction.Redact(text).Trim(); // secrets never travel between sessions; trailing newlines are UI noise
+        var (peerRefusal, peerCaution) = ScreenPeer(text);
+        if (peerRefusal is not null) return peerRefusal;
         var hop = from.CurrentHop + 1;
         if (hop > MaxHop) return "Error: this conversation between sessions has gone on long enough (depth limit). Stop messaging and report to the user.";
         if (Permission(from.Id, target.Id) == false) return $"Error: the user blocked messages from you to \"{target.Title}\".";
         wait = Math.Clamp(wait, 0, MaxWaitSeconds);
         if (wait > 0 && WouldDeadlock(from, target)) return $"Error: \"{target.Title}\" is (indirectly) waiting for a reply from you, so waiting for it would deadlock. Send without waiting.";
 
-        var m = new PeerMessage(NewId(), from.Id, from.Title, target.Id, text, hop, null, DateTime.UtcNow);
+        var m = new PeerMessage(NewId(), from.Id, from.Title, target.Id, text, hop, null, DateTime.UtcNow) { Caution = peerCaution };
         _messages[m.Id] = m;
         TaskCompletionSource<string>? tcs = null;
         if (wait > 0)
@@ -341,10 +367,12 @@ public sealed class ChatHost(AgentConfig config, IChatClient client, IOptions<Re
         if (Find(orig.FromId) is not { } sender) return "Error: that session no longer exists.";
         if (string.IsNullOrWhiteSpace(text)) return "Error: the reply is empty.";
         if (text.Length > MaxMessageChars) return $"Error: the reply is too long (max {MaxMessageChars} characters).";
-        text = RedactingAIFunction.Redact(text);
+        text = RedactingAIFunction.Redact(text).Trim(); // secrets never travel between sessions; trailing newlines are UI noise
+        var (peerRefusal, peerCaution) = ScreenPeer(text);
+        if (peerRefusal is not null) return peerRefusal;
         var hop = from.CurrentHop + 1;
         if (hop > MaxHop) return "Error: this conversation between sessions has gone on long enough (depth limit). Stop messaging and report to the user.";
-        var m = new PeerMessage(NewId(), from.Id, from.Title, sender.Id, text, hop, messageId, DateTime.UtcNow);
+        var m = new PeerMessage(NewId(), from.Id, from.Title, sender.Id, text, hop, messageId, DateTime.UtcNow) { Caution = peerCaution };
         _messages[m.Id] = m;
         if (_waiters.TryRemove(messageId, out var w)) w.TrySetResult($"Reply from \"{from.Title}\":\n{text}"); // the sender is blocked on exactly this
         else sender.ReceivePeer(m); // replies to a message you were sent need no new permission

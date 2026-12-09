@@ -12,6 +12,34 @@
             </div>
         }
     </div>
+    <h3>File allowlists</h3>
+    <p class="hint">Glob patterns (relative to the working directory, '/'-separated). Empty list = allow everything.</p>
+    <div class="srv">
+        <div class="row"><b>Read allowlist</b></div>
+        @foreach (var p in _read)
+        {
+            <div class="row tool-row">
+                <span>@p</span>
+                <button style="flex:0" @onclick="() => RemovePattern(true, p)">Remove</button>
+            </div>
+        }
+        <div class="row">
+            <input placeholder="Pattern, e.g. src/** or **/*.cs" @bind="_newRead" @onkeydown="OnReadKeyDown" />
+            <button style="flex:0" @onclick="AddRead" disabled="@string.IsNullOrWhiteSpace(_newRead)">Add</button>
+        </div>
+        <div class="row"><b>Write/Edit allowlist</b></div>
+        @foreach (var p in _write)
+        {
+            <div class="row tool-row">
+                <span>@p</span>
+                <button style="flex:0" @onclick="() => RemovePattern(false, p)">Remove</button>
+            </div>
+        }
+        <div class="row">
+            <input placeholder="Pattern, e.g. src/** or **/*.cs" @bind="_newWrite" @onkeydown="OnWriteKeyDown" />
+            <button style="flex:0" @onclick="AddWrite" disabled="@string.IsNullOrWhiteSpace(_newWrite)">Add</button>
+        </div>
+    </div>
     <h3>MCP servers</h3>
     @foreach (var c in Config.Connections)
     {
@@ -57,10 +85,28 @@
 @code {
     private bool _adding;
     private string _newName = "", _newTransport = "Http", _newTarget = "", _newArgs = "", _newAuth = "";
+    private string _newRead = "", _newWrite = "";
+    private List<string> _read = [], _write = [];
 
-    protected override void OnInitialized() => Config.Changed += OnChanged;
-    private void OnChanged() => _ = InvokeAsync(StateHasChanged);
+    protected override void OnInitialized() { Config.Changed += OnChanged; _read = [.. Config.ReadAllowlist]; _write = [.. Config.WriteAllowlist]; }
+    private void OnChanged() => _ = InvokeAsync(() => { _read = [.. Config.ReadAllowlist]; _write = [.. Config.WriteAllowlist]; StateHasChanged(); });
     public void Dispose() => Config.Changed -= OnChanged;
+
+    private void AddRead() { AddPattern(_newRead, _read, Config.SetReadAllowlist, () => _newRead = ""); }
+    private void AddWrite() { AddPattern(_newWrite, _write, Config.SetWriteAllowlist, () => _newWrite = ""); }
+    private void RemovePattern(bool read, string p) { if (read) { _read.Remove(p); Config.SetReadAllowlist(_read); } else { _write.Remove(p); Config.SetWriteAllowlist(_write); } }
+
+    private void AddPattern(string input, List<string> list, Action<IEnumerable<string>> save, Action clear)
+    {
+        var pattern = input.Trim().Replace('\\', '/');
+        clear();
+        if (pattern.Length == 0 || list.Contains(pattern)) return;
+        list.Add(pattern);
+        save(list);
+    }
+
+    private void OnReadKeyDown(Microsoft.AspNetCore.Components.Web.KeyboardEventArgs e) { if (e.Key == "Enter") AddRead(); }
+    private void OnWriteKeyDown(Microsoft.AspNetCore.Components.Web.KeyboardEventArgs e) { if (e.Key == "Enter") AddWrite(); }
 
     private async Task AddServerAsync()
     {

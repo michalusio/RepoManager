@@ -23,7 +23,7 @@
                         <pre>@m.Detail</pre>
                     }</details>
                 }
-                else if (m.Kind == "text")
+                else if (m.Kind == "text" || m.Kind == "user")
                 {
                     @((MarkupString)Md(m.Text))
                 }
@@ -89,7 +89,13 @@
         <span>Tools @Fmt(u.Tools)</span>
         <span>Project @Fmt(u.Project)</span>
         <span>Messages @Fmt(u.Messages)</span>
-        <b class="@(u.Percent >= 90 ? "err" : "")">Total @Fmt(u.Total) / @Fmt(u.Max) (@u.Percent.ToString("0.#")%)</b>
+        <b class="@(u.Percent >= 90 ? "err" : "")" style="cursor:pointer" @onclick="ToggleUsage" title="Click for session token usage stats">Total @Fmt(u.Total) / @Fmt(u.Max) (@u.Percent.ToString("0.#")%)</b>
+        @if (_showUsage)
+        {
+            <span class="usage" style="color:#9aa">
+                In @Fmt2(snap.Usage.InputTokens) · Cached in @Fmt2(snap.Usage.CachedInputTokens) · Out @Fmt2(snap.Usage.OutputTokens)
+            </span>
+        }
     </div>
     <div class="bar">
         <textarea rows="2" @bind="_input" @bind:event="oninput" @onkeydown="OnKey" placeholder="@(busy || snap.Pending ? "Agent is busy: your message will be queued" : "Message (Enter to send, Shift+Enter for newline)")"></textarea>
@@ -115,6 +121,9 @@
     private string Log => LogId ?? Info.Id;
 
     private string _input = "";
+    private bool _showUsage;
+
+    private void ToggleUsage() => _showUsage = !_showUsage;
 
     protected override void OnInitialized() => Info.Changed += OnChanged;
 
@@ -192,6 +201,7 @@
         });
 
     private static string Fmt(int n) => n >= 1_000_000 ? $"{n / 1_000_000.0:0.#}M" : n >= 1000 ? $"{n / 1000.0:0.#}k" : n.ToString();
+    private static string Fmt2(long n) => n >= 1_000_000 ? $"{n / 1_000_000.0:0.#}M" : n >= 1000 ? $"{n / 1000.0:0.#}k" : n.ToString();
 
     // Tool schemas only change when the tool set does; don't re-serialize them on every streamed update.
     private string _toolSig = "";

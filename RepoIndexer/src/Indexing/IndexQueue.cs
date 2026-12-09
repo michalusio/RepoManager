@@ -36,9 +36,10 @@ public sealed class IndexQueue
     private readonly Queue<WorkItem> _normal = new();
     private readonly SemaphoreSlim _signal = new(0);
 
+    /// <summary>Number of items ready to be served to the consumer (not those still inside a debounce delay).</summary>
     public int PendingCount
     {
-        get { lock (_gate) return _pending.Count + _urgent.Count + _normal.Count; }
+        get { lock (_gate) return _urgent.Count + _normal.Count; }
     }
 
     /// <summary>Schedules <paramref name="request"/>; a repeat within <paramref name="debounce"/> restarts the timer.</summary>

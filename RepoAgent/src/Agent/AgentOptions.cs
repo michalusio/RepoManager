@@ -3,6 +3,8 @@ namespace RepoAgent.Configuration;
 public sealed class AgentOptions
 {
     public ChatOptions Chat { get; set; } = new();
+    /// <summary>JEV decision model (Lancet, Python subprocess). Empty ModelDirectory = off.</summary>
+    public RepoAgent.Shared.Jev.JevOptions Jev { get; set; } = new();
 }
 
 public sealed class ChatOptions
