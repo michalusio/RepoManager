@@ -16,6 +16,9 @@
     <DockerDefaultTargetOS>Linux</DockerDefaultTargetOS>
     <DockerfileContext>.</DockerfileContext>
   </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="RepoIndexer.Tests" />
+  </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="Markdig" Version="1.6.0" />

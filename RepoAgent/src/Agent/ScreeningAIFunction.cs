@@ -18,19 +18,19 @@ public sealed class ScreeningAIFunction(AIFunction inner, JevDecider jev) : Dele
         var result = await _inner.InvokeAsync(arguments, cancellationToken);
         return result switch
         {
-            string s => Screen(s, cancellationToken),
+            string s => await ScreenAsync(s, cancellationToken),
             System.Text.Json.JsonElement { ValueKind: System.Text.Json.JsonValueKind.String } j
-                => Screen(j.GetString()!, cancellationToken), // AIFunctionFactory serializes tool results to a JSON string element
+                => await ScreenAsync(j.GetString()!, cancellationToken), // AIFunctionFactory serializes tool results to a JSON string element
             _ => result,
         };
     }
 
-    private object Screen(string text, CancellationToken cancellationToken)
+    private async Task<object> ScreenAsync(string text, CancellationToken cancellationToken)
     {
         if (text.Length == 0) return text;
         try
         {
-            var verdict = jev.ScreenToolResultAsync(text, cancellationToken).GetAwaiter().GetResult();
+            var verdict = await jev.ScreenToolResultAsync(text, cancellationToken);
             if (verdict is { Classification: "risky" or "review" })
                 return $"[JEV caution: a safety check flagged this tool result ({verdict.Classification}" +
                        (verdict.Score is { } s ? $", risk {s:0.000}" : "") +

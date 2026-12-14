@@ -33,7 +33,9 @@ internal sealed class PeerHostFixture : IDisposable
 {
     private readonly ToolsFixture _fx = new();
 
-    public PeerHostFixture() => Host = new ChatHost(_fx.Config, new PeerChatClientStub(), TestSupport.Opts());
+    public PeerHostFixture() : this(new PeerChatClientStub()) { }
+
+    public PeerHostFixture(IChatClient client) => Host = new ChatHost(_fx.Config, client, new TokenCounter(TestSupport.Opts()), TestSupport.Opts());
 
     public ChatHost Host { get; }
     public AgentConfig Config => _fx.Config;
@@ -83,8 +85,8 @@ internal sealed class PeerHostFixture : IDisposable
 
     public static ChatItem? Last(AgentSession s, string kind) => Items(s).LastOrDefault(i => i.Kind == kind);
 
-    /// <summary>The most recent first-contact message still waiting for the user's decision.</summary>
-    public static PeerMessage? Held(AgentSession s) => Items(s).LastOrDefault(i => i.Peer is not null)?.Peer;
+    /// <summary>Nothing waits for the user's decision now that first-contact approval is gone.</summary>
+    public static bool NothingHeld(AgentSession s) => Items(s).All(i => i.Kind != "peer ask");
 
     /// <summary>Polls until the condition holds (tool invocations may start asynchronously).</summary>
     public static void WaitUntil(Func<bool> condition, int timeoutMs = 5000)

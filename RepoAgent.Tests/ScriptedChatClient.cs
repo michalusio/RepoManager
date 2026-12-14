@@ -16,6 +16,7 @@ internal sealed class ScriptedChatClient : IChatClient
 {
     private readonly object _lock = new();
     private readonly Queue<Func<IList<ChatResponseUpdate>>> _scripts = new();
+    private readonly Queue<string> _responses = new(); // non-streaming GetResponseAsync answers (compaction)
 
     /// <summary>Requests in call order (the messages as they were handed to the client).</summary>
     public List<CapturedRequest> Requests { get; } = [];
@@ -23,8 +24,19 @@ internal sealed class ScriptedChatClient : IChatClient
     /// <summary>Queues the streamed response for the next call to the model.</summary>
     public void Enqueue(params ChatResponseUpdate[] updates) { lock (_lock) _scripts.Enqueue(() => updates); }
 
+    /// <summary>Queues the answer for the next non-streaming call to the model (used by compaction).</summary>
+    public void EnqueueResponse(string text) { lock (_lock) _responses.Enqueue(text); }
+
     public Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
-        => throw new NotSupportedException("the agent only streams");
+    {
+        lock (_lock)
+        {
+            Requests.Add(new([.. messages], options));
+            if (!_responses.TryDequeue(out var text))
+                throw new InvalidOperationException("no scripted response was queued for this model call");
+            return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, text)));
+        }
+    }
 
     public IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
     {
@@ -63,6 +75,9 @@ internal static class Updates
 
     public static ChatResponseUpdate Call(string callId, string name)
         => new(ChatRole.Assistant, new List<AIContent> { new FunctionCallContent(callId, name, new Dictionary<string, object?>()) });
+
+    public static ChatResponseUpdate Call(string callId, string name, Dictionary<string, object?> args)
+        => new(ChatRole.Assistant, new List<AIContent> { new FunctionCallContent(callId, name, args) });
 }
 
 /// <summary>
@@ -77,15 +92,25 @@ internal sealed class SessionHarness : IDisposable
 
     public ScriptedChatClient Client { get; } = new();
     public AgentConfig Config => _fx.Config;
+    /// <summary>The fixture's throwaway working directory: write files here for Read/Glob calls.</summary>
+    public ToolsFixture Fx => _fx;
     public AgentSession Session { get; }
 
-    public SessionHarness()
+    public SessionHarness(Action<RepoAgent.Configuration.ChatOptions>? configureChat = null, bool withToolLoop = false)
     {
-        // No pre-load here deliberately: the run calls EnsureLoadedAsync() itself, so what the model
-        // actually sees is whatever agent-settings.json says at that moment (same as the app after init).
-        // Tests that change Effort call Config.Save() first — exactly like PromptTab does.
-        _host = new ChatHost(_fx.Config, Client, TestSupport.Opts());
-        Session = new AgentSession("test-" + Guid.NewGuid().ToString("N")[..8], "Test session", null, _host, _fx.Config, Client, TestSupport.Opts());
+        var opts = TestSupport.Opts(configure: configureChat);
+        var tokens = new TokenCounter(noTokenizer: true); // estimate only: deterministic token counts in tests
+        // withToolLoop wires the production pipeline around the stub client, so scripted tool calls are
+        // actually executed (and queue injection / the request cap behave like in the app). Without it the
+        // raw stub is used, which is what the reasoning/effort tests capture.
+        var chat = withToolLoop
+            ? new ChatClientBuilder(Client)
+                .UseFunctionInvocation(loggerFactory: null, f => f.MaximumIterationsPerRequest = 1000)
+                .Use(inner => new QueueInjectingChatClient(inner))
+                .Build()
+            : Client;
+        _host = new ChatHost(_fx.Config, chat, tokens, opts);
+        Session = new AgentSession("test-" + Guid.NewGuid().ToString("N")[..8], "Test session", null, _host, _fx.Config, chat, tokens, opts);
     }
 
     /// <summary>Sends one user message and waits for the run to finish; returns what the tab shows.</summary>

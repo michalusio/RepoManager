@@ -82,11 +82,11 @@ public class AllowlistTests
     }
 
     [Fact]
-    public void AllowlistSurvivesReload()
+    public async Task AllowlistSurvivesReload()
     {
         using var fx = new ToolsFixture();
         fx.Config.SetWriteAllowlist(["src/**"]);
-        fx.Config.EnsureLoadedAsync().GetAwaiter().GetResult(); // already loaded: no-op, but the setter saved
+        await fx.Config.EnsureLoadedAsync(); // already loaded: no-op, but the setter saved
 
         Assert.StartsWith("Created", fx.Tools.Write("src/a.cs", "x"));
         Assert.StartsWith("Error: the Write/Edit allowlist", fx.Tools.Write("docs/readme.md", "x"));

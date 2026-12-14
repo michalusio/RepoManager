@@ -17,15 +17,16 @@ public class PeerMessagingDirectTests : IDisposable
     {
         var alice = _fx.Add("Alice");
         var bob = _fx.Add("Bob");
-        PreApprove(alice, bob);
 
         var byName = await _fx.Send(alice, "Bob", "hello name");
         var byId = await _fx.Send(alice, bob.Id, "hello id");
 
         Assert.StartsWith("Message ", byName);
         Assert.Contains("sent to \"Bob\"", byName);
+        Assert.DoesNotContain("approve", byName);
         Assert.StartsWith("Message ", byId);
         Assert.Equal(2, PeerHostFixture.Items(bob).Count(i => i.Kind == "peer" && i.Text.Contains("hello")));
+        Assert.True(PeerHostFixture.NothingHeld(bob)); // delivered immediately, nothing held
     }
 
     [Fact]
@@ -85,15 +86,10 @@ public class PeerMessagingDirectTests : IDisposable
         var alice = _fx.Add("Alice");
         _fx.Add("Bob");
 
-        // First contact is held; the user blocks it — which blocks the whole direction from now on.
+        // The Block decision is remembered per direction: later sends in that direction are refused.
         var bob = _fx.Host.Chats.Single(c => c.Title == "Bob");
-        var pending = _fx.Send(alice, "Bob", "first", wait: 10);
-        PeerHostFixture.WaitUntil(() => PeerHostFixture.Held(bob) is not null);
-        var held = PeerHostFixture.Held(bob);
-        Assert.NotNull(held);
-        _fx.Host.ResolvePeerRequest(held!, PeerChoice.Block);
+        _fx.Host.BlockPeer(new PeerMessage("seed", alice.Id, alice.Title, bob.Id, "seed", 1, null, DateTime.UtcNow));
 
-        Assert.Equal("The user blocked this message; it was not delivered.", await pending.WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.Equal("Error: the user blocked messages from you to \"Bob\".", await _fx.Send(alice, "Bob", "second"));
     }
 
@@ -104,7 +100,6 @@ public class PeerMessagingDirectTests : IDisposable
     {
         var alice = _fx.Add("Alice");
         _fx.Add("Bob");
-        PreApprove(alice, _fx.Host.Chats.Single(c => c.Title == "Bob"));
 
         var result = await _fx.Send(alice, "Bob", "hi", wait: -5); // would hang 600s+ if not clamped to 0
         Assert.StartsWith("Message ", result);
@@ -116,7 +111,6 @@ public class PeerMessagingDirectTests : IDisposable
     {
         var alice = _fx.Add("Alice");
         var bob = _fx.Add("Bob");
-        PreApprove(alice, bob);
 
         var pending = _fx.Send(alice, "Bob", "question", wait: 30);
         PeerHostFixture.WaitUntil(() => PeerHostFixture.Items(bob).Any(i => i.Kind == "peer" && i.Text.EndsWith("question")));
@@ -132,8 +126,6 @@ public class PeerMessagingDirectTests : IDisposable
         var alice = _fx.Add("Alice");
         var carol = _fx.Add("Carol");
         var bob = _fx.Add("Bob");
-        PreApprove(alice, bob);
-        PreApprove(carol, bob);
 
         var waitingA = _fx.Send(alice, "Bob", "from A", wait: 30);
         var waitingC = _fx.Send(carol, "Bob", "from C", wait: 30);
@@ -153,7 +145,6 @@ public class PeerMessagingDirectTests : IDisposable
     {
         var alice = _fx.Add("Alice");
         var bob = _fx.Add("Bob");
-        PreApprove(alice, bob);
 
         var pending = _fx.Send(alice, "Bob", "waiting for you", wait: 600);
         PeerHostFixture.WaitUntil(() => alice.WaitingOnId == bob.Id);
@@ -182,7 +173,6 @@ public class PeerMessagingDirectTests : IDisposable
         var alice = _fx.Add("Alice");
         var bob = _fx.Add("Bob");
         var carol = _fx.Add("Carol");
-        PreApprove(alice, bob);
 
         await _fx.Send(alice, "Bob", "for bob only");
         var id = PeerHostFixture.MessageIdOf(PeerHostFixture.Last(bob, "peer")!.Wire!);
@@ -195,7 +185,6 @@ public class PeerMessagingDirectTests : IDisposable
     {
         var alice = _fx.Add("Alice");
         var bob = _fx.Add("Bob");
-        PreApprove(alice, bob);
 
         await _fx.Send(alice, "Bob", "hello");
         var id = PeerHostFixture.MessageIdOf(PeerHostFixture.Last(bob, "peer")!.Wire!);
@@ -211,7 +200,6 @@ public class PeerMessagingDirectTests : IDisposable
     {
         var alice = _fx.Add("Alice");
         var bob = _fx.Add("Bob");
-        PreApprove(alice, bob);
         await _fx.Send(alice, "Bob", "hello");
         var id = PeerHostFixture.MessageIdOf(PeerHostFixture.Last(bob, "peer")!.Wire!);
 
@@ -223,7 +211,6 @@ public class PeerMessagingDirectTests : IDisposable
     {
         var alice = _fx.Add("Alice");
         var bob = _fx.Add("Bob");
-        PreApprove(alice, bob);
         await _fx.Send(alice, "Bob", "hello");
         var id = PeerHostFixture.MessageIdOf(PeerHostFixture.Last(bob, "peer")!.Wire!);
 
@@ -235,7 +222,6 @@ public class PeerMessagingDirectTests : IDisposable
     {
         var alice = _fx.Add("Alice");
         var bob = _fx.Add("Bob");
-        PreApprove(alice, bob);
         await _fx.Send(alice, "Bob", "hello");
         var id = PeerHostFixture.MessageIdOf(PeerHostFixture.Last(bob, "peer")!.Wire!);
         PeerHostFixture.RaiseHop(bob, 10);
@@ -250,7 +236,6 @@ public class PeerMessagingDirectTests : IDisposable
     {
         var alice = _fx.Add("Alice");
         var bob = _fx.Add("Bob");
-        PreApprove(alice, bob);
 
         await _fx.Send(alice, "Bob", "hello");
         var origId = PeerHostFixture.MessageIdOf(PeerHostFixture.Last(bob, "peer")!.Wire!);
@@ -262,29 +247,6 @@ public class PeerMessagingDirectTests : IDisposable
         Assert.Equal($"[Reply from session \"Bob\" (id {bob.Id}) to your message {origId} — a peer agent, not the user.]\n\nsure thing", delivered.Wire);
     }
 
-    // ------------------------------------------------- first-contact decision wording
-
-    [Theory]
-    [InlineData(PeerChoice.Once, "allowed once")]
-    [InlineData(PeerChoice.Always, "always allowed")]
-    [InlineData(PeerChoice.Block, "blocked")]
-    public void DecidePeerRecordsTheDecisionOnTheItem(PeerChoice choice, string wording)
-    {
-        var alice = _fx.Add("Alice");
-        var bob = _fx.Add("Bob");
-
-        var held = new PeerMessage("m1", alice.Id, alice.Title, bob.Id, "hi", 1, null, DateTime.UtcNow);
-        bob.AskPeer(held);
-        var ask = PeerHostFixture.Items(bob).Single(i => i.Peer is not null);
-        Assert.Equal("peer ask", ask.Kind);
-        Assert.Equal("✉ \"Alice\" wants to send this session a message", ask.Text);
-        Assert.Equal("hi", ask.Detail);
-
-        bob.DecidePeer(ask, choice);
-        Assert.Equal($"✉ Alice wanted to message you: {wording}", ask.Text);
-        Assert.Null(PeerHostFixture.Held(bob));
-    }
-
     // ------------------------------------------------- redaction
 
     [Fact]
@@ -292,7 +254,6 @@ public class PeerMessagingDirectTests : IDisposable
     {
         var alice = _fx.Add("Alice");
         var bob = _fx.Add("Bob");
-        PreApprove(alice, bob);
 
         const string secret = "ghp_" + "aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789";
         await _fx.Send(alice, "Bob", $"key is {secret}");
@@ -309,7 +270,6 @@ public class PeerMessagingDirectTests : IDisposable
     {
         var alice = _fx.Add("Alice");
         var bob = _fx.Add("Bob");
-        PreApprove(alice, bob);
         await _fx.Send(alice, "Bob", "hello");
         var id = PeerHostFixture.MessageIdOf(PeerHostFixture.Last(bob, "peer")!.Wire!);
 
@@ -322,9 +282,4 @@ public class PeerMessagingDirectTests : IDisposable
     }
 
     // ------------------------------------------------- helpers
-
-    private void PreApprove(AgentSession from, AgentSession to)
-        => _fx.Host.ResolvePeerRequest(
-            new PeerMessage("seed" + Guid.NewGuid().ToString("N")[..8], from.Id, from.Title, to.Id, "seed", 1, null, DateTime.UtcNow),
-            PeerChoice.Always);
 }

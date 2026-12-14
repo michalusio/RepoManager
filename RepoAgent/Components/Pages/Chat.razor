@@ -9,7 +9,7 @@
     <div class="tabs">
         @if (!_split)
         {
-            @foreach (var t in new[] { "MCP", "Prompt" })
+            @foreach (var t in new[] { "MCP", "Prompt", "Issues" })
             {
                 var tab = t;
                 <button class="tab @(_tab == tab ? "active" : "")" @onclick="() => Tab = tab">@tab</button>
@@ -58,6 +58,17 @@
                                     @onclick="() => StartGroupEdit(chat)">no group</button>
                         }
                     }
+                    @* Profile dropdown: which profile's MCP/prompt settings this session uses. *@
+                    @if (chat.ParentId is null)
+                    {
+                        <select class="tab-prof" title="Profile: the persisted MCP and prompt settings this session uses. Changes apply to its next run."
+                                value="@chat.ProfileName" @onchange="e => Host.SetProfile(chat.Id, e.Value?.ToString())">
+                            @foreach (var p in Config.Profiles)
+                            {
+                                <option value="@p.Name">@p.Name</option>
+                            }
+                        </select>
+                    }
                     <button class="tab-close" disabled="@chat.Busy" title="Close" @onclick="() => CloseChat(chat.Id)">×</button>
                 </span>
             }
@@ -79,6 +90,7 @@
 
     @* All tabs stay mounted (just hidden) so chat history, scroll position and half-typed input survive tab and view switches. *@
     <div class="pane @Hidden("MCP")"><McpTab /></div>
+    <div class="pane @Hidden("Issues")"><IssuesTab /></div>
     <div class="pane @Hidden("Prompt")"><PromptTab /></div>
     @foreach (var c in Host.Chats)
     {
@@ -179,7 +191,7 @@
             FocusGroupTab(_focusGroup);
             Host.ActiveId = ""; // no single session is in view now; attention flashes on group tabs instead
         }
-        else if (_tab is not ("MCP" or "Prompt") && Host.Chats.All(c => c.Id != _tab)) Tab = Host.Chats[0].Id;
+        else if (_tab is not ("MCP" or "Prompt" or "Issues") && Host.Chats.All(c => c.Id != _tab)) Tab = Host.Chats[0].Id;
         else Host.ActiveId = _tab;
     }
 
@@ -208,7 +220,7 @@
     {
         if (!_split)
         {
-            if (_tab is not ("MCP" or "Prompt") && Host.Chats.All(c => c.Id != _tab)) Tab = Host.Chats[0].Id;
+            if (_tab is not ("MCP" or "Prompt" or "Issues") && Host.Chats.All(c => c.Id != _tab)) Tab = Host.Chats[0].Id;
         }
         else
         {

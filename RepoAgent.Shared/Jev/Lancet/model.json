@@ -1,0 +1,49 @@
+{
+  "format": "ettin-hybrid-w8-1",
+  "name": "LANCET Nano",
+  "version": "0.6.0",
+  "internalId": "round74 / branchB-ep02",
+  "kind": "ettin-encoder-150m-single-window-hybrid-w8",
+  "parameters": 149408514,
+  "base": {
+    "repo": "jhu-clsp/ettin-encoder-150m",
+    "revision": "45d08642849e5c5701b162671ac811b7654bfd9f"
+  },
+  "lineage": "jhu-clsp/ettin-encoder-150m (MIT) -> Round 74 (shared-basin Epoch 1 + branchB-ep02)",
+  "onnx": "encoder-int8.onnx",
+  "input": {
+    "maxTokens": 1024,
+    "maxUtf8Bytes": 8192,
+    "shellTag": "<shell={shell}>\n",
+    "shells": [
+      "bash",
+      "powershell",
+      "cmd"
+    ],
+    "clsTokenId": 50281,
+    "sepTokenId": 50282
+  },
+  "supportedShells": [
+    "bash",
+    "powershell",
+    "cmd"
+  ],
+  "calibration": {
+    "bias": 0.0,
+    "scale": 1.0
+  },
+  "reviewLogitThreshold": 3.7140137401453543,
+  "riskyLogitThreshold": 4.507165759923561,
+  "reviewThreshold": 0.9762007396842256,
+  "riskyThreshold": 0.9890906499348503,
+  "bands": "risk logit >= riskyLogitThreshold: risky; >= reviewLogitThreshold: review; otherwise not_flagged",
+  "reviewThresholdRule": "quantized pooled authored-core + wrapper61 held-out dev safe interruption 1.90% (5,560 dev safe rows)",
+  "riskyThresholdRule": "quantized pooled authored-core + wrapper61 held-out dev safe block 0.45% (5,560 dev safe rows)",
+  "askHead": "diagnostic only; never sets the band",
+  "ownerAuthorizedShellRiskAll": true,
+  "shellRiskInDistributionDisclosure": "ShellRisk-Bench train and test splits (excluding GPL gtfobins/nl2bash) were fitted per owner authorization; Bench 3 core and Neutral remain unseen.",
+  "hostedModelOutputsUsed": false,
+  "researchModelJsonSha256": "fe19709cdb016f3f7efdb7c3f3efc67c6559fca9caa149539d461c46f4762dd1",
+  "experimental": true,
+  "executionAuthorized": false
+}

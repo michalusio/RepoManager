@@ -32,9 +32,20 @@ public sealed class SearchService(NpgsqlDataSource db, IEmbeddingGenerator<strin
     {
         var embedding = await embedder.GenerateVectorAsync(query, cancellationToken: ct);
 
-        // NOTE: the WHERE filter on the vector arm is applied after the HNSW scan. With many worktrees/repos,
-        // enable pgvector iterative scans (SET hnsw.iterative_scan = relaxed_order) or partition by repository.
-        await using var cmd = db.CreateCommand($"""
+        var hits = new List<SearchHit>();
+        // One connection + transaction per search: `SET LOCAL hnsw.iterative_scan` scopes the setting (and its
+        // runtime cost) to exactly this query and its two arms.
+        await using var conn = await db.OpenConnectionAsync(ct);
+        await using var tx = await conn.BeginTransactionAsync(ct);
+
+        // Iterative scans make the HNSW index honour the WHERE worktree filter: pgvector keeps scanning past the
+        // top-50 until enough rows match (strict_order: don't return anything less similar first). Without it,
+        // the KNN top-50 is global across all worktrees and the filter afterwards shrinks it to a few (or zero)
+        // hits for small worktrees in multi-repo setups. Needs pgvector >= 0.8.0.
+        await using (var setup = new NpgsqlCommand("SET LOCAL hnsw.iterative_scan = strict_order", conn, tx))
+            await setup.ExecuteNonQueryAsync(ct);
+
+        await using var cmd = new NpgsqlCommand($$"""
             WITH scope AS (
                 SELECT wf.blob_sha, wt.path AS worktree, wf.path
                 FROM worktree_files wf
@@ -48,17 +59,19 @@ public sealed class SearchService(NpgsqlDataSource db, IEmbeddingGenerator<strin
                 FROM chunks c
                 WHERE c.blob_sha IN (SELECT blob_sha FROM scope_blobs)
                 ORDER BY c.embedding <=> @embedding
-                LIMIT {CandidatesPerArm}
+                LIMIT {{CandidatesPerArm}}
             ),
             fts AS (
-                SELECT c.id, row_number() OVER (ORDER BY ts_rank_cd(c.tsv, q) DESC) AS rank
+                -- ts_rank_cd over both arms of the OR: the body tsvector OR the camelCase-split ident tsvector,
+                -- so symbol-name-only matches get a real (non-zero) rank and sort sensibly instead of 0.
+                SELECT c.id, row_number() OVER (ORDER BY ts_rank_cd(c.tsv, q) DESC, ts_rank_cd(c.ident_tsv, q) DESC) AS rank
                 FROM chunks c, websearch_to_tsquery('simple', @query) q
                 WHERE (c.tsv @@ q OR c.ident_tsv @@ q) AND c.blob_sha IN (SELECT blob_sha FROM scope_blobs)
-                ORDER BY ts_rank_cd(c.tsv, q) DESC
-                LIMIT {CandidatesPerArm}
+                ORDER BY ts_rank_cd(c.tsv, q) DESC, ts_rank_cd(c.ident_tsv, q) DESC
+                LIMIT {{CandidatesPerArm}}
             ),
             fused AS (
-                SELECT id, SUM(1.0 / ({RrfK} + rank)) AS score
+                SELECT id, SUM(1.0 / ({{RrfK}} + rank)) AS score
                 FROM (SELECT id, rank FROM vec UNION ALL SELECT id, rank FROM fts) ranked
                 GROUP BY id
                 ORDER BY score DESC
@@ -71,14 +84,13 @@ public sealed class SearchService(NpgsqlDataSource db, IEmbeddingGenerator<strin
             JOIN chunks c ON c.id = f.id
             JOIN blobs b ON b.sha = c.blob_sha
             ORDER BY f.score DESC
-            """);
+            """, conn, tx);
         cmd.Parameters.Add(new NpgsqlParameter("worktree", NpgsqlDbType.Text) { Value = (object?)worktreePath ?? DBNull.Value });
         cmd.Parameters.Add(new NpgsqlParameter("prefix", NpgsqlDbType.Text) { Value = (object?)pathPrefix ?? DBNull.Value });
         cmd.Parameters.AddWithValue("embedding", new Vector(embedding));
         cmd.Parameters.AddWithValue("query", query);
         cmd.Parameters.AddWithValue("limit", Math.Clamp(limit, 1, 50));
 
-        var hits = new List<SearchHit>();
         await using var r = await cmd.ExecuteReaderAsync(ct);
         while (await r.ReadAsync(ct))
         {

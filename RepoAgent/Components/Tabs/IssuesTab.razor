@@ -1,0 +1,60 @@
+@implements IDisposable
+@inject GhIssueBoard Board
+
+<div class="page">
+    <ProfileBar />
+    <h3>Issues</h3>
+    <div class="srv">
+        <div class="row">
+            <select value="@Board.SelectedProject?.ToString()" @onchange="OnProjectChanged">
+                <option value="">— select a GitHub project —</option>
+                @foreach (var p in Board.Projects)
+                {
+                    <option value="@p.Number.ToString()">@p.Title (@p.Owner)</option>
+                }
+            </select>
+            <button style="flex:0" @onclick="Refresh" disabled="@Board.Loading">@(Board.Loading ? "Refreshing..." : "Refresh")</button>
+            <small class="hint">@(Board.LastRefresh == default ? "not refreshed yet" : $"last refresh {Board.LastRefresh:HH:mm:ss}; auto-refresh every 60s")</small>
+        </div>
+        @if (Board.Error is not null)
+        {
+            <div class="err">@Board.Error</div>
+        }
+        else if (Board.SelectedProject is null)
+        {
+            <p class="hint">Select a project to see its issues in status Ready.</p>
+        }
+        else
+        {
+            <div class="row"><b>@(Board.Projects.FirstOrDefault(p => p.Number == Board.SelectedProject)?.Title ?? Board.SelectedProject.ToString()) — Ready issues (@Board.Issues.Count)</b></div>
+            @if (Board.Issues.Count == 0 && !Board.Loading)
+            {
+                <p class="hint">No issues in status Ready.</p>
+            }
+            @foreach (var i in Board.Issues)
+            {
+                <div class="row tool-row">
+                    <span>#@i.Number @i.Title@(i.Repo is null ? null : $" ({i.Repo})")</span>
+                    @if (i.Url is not null)
+                    {
+                        <a style="flex:0" href="@i.Url" target="_blank">open</a>
+                    }
+                </div>
+            }
+        }
+    </div>
+</div>
+
+@code {
+    private void OnProjectChanged(Microsoft.AspNetCore.Components.ChangeEventArgs e)
+    {
+        if (int.TryParse(e.Value?.ToString() ?? "", out var n)) Board.Select(n);
+        else Board.Clear();
+    }
+
+    private Task Refresh() => Board.RefreshAsync();
+
+    protected override void OnInitialized() { Board.Changed += OnChanged; Board.Start(); }
+    private void OnChanged() => _ = InvokeAsync(StateHasChanged);
+    public void Dispose() => Board.Changed -= OnChanged;
+}

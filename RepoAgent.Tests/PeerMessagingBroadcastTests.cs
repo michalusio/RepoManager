@@ -3,7 +3,7 @@ using Xunit;
 
 namespace RepoAgent.Tests;
 
-/// <summary>Broadcast: tool presence, error paths, group fan-out, first-contact approval, redaction.</summary>
+/// <summary>Broadcast: tool presence, error paths, group fan-out, the blocklist, redaction.</summary>
 [Collection("C1PeerMessaging")]
 public class PeerMessagingBroadcastTests : IDisposable
 {
@@ -40,7 +40,7 @@ public class PeerMessagingBroadcastTests : IDisposable
     {
         var me = _fx.Add("Alice");
         var tools = BuiltInTools.ForSession(_fx.Tools(me));
-        Assert.Equal(new[] { "Subagent", "ListSessions", "SendMessage", "Reply", "Plan" }, tools.Select(t => t.Name).ToArray());
+        Assert.Equal(new[] { "Subagent", "ListSessions", "SendMessage", "SendTask", "Reply", "Plan" }, tools.Select(t => t.Name).ToArray());
     }
 
     // ------------------------------------------------- error paths
@@ -114,15 +114,10 @@ public class PeerMessagingBroadcastTests : IDisposable
         me.Group = bob.Group = carol.Group = "team";
         dave.Group = "elsewhere";
 
-        // Grant Bob and Carol permission beforehand so the broadcast is delivered, not held.
-        _fx.Host.ResolvePeerRequest(
-            new PeerMessage("seed1", me.Id, me.Title, bob.Id, "seed", 1, null, DateTime.UtcNow), PeerChoice.Always);
-        _fx.Host.ResolvePeerRequest(
-            new PeerMessage("seed2", me.Id, me.Title, carol.Id, "seed", 1, null, DateTime.UtcNow), PeerChoice.Always);
 
         var result = await _fx.Broadcast(me, "hello team");
 
-        Assert.Contains("delivered to 2 session(s)", result);
+        Assert.Contains("delivered to 2 of 2 session(s)", result);
         Assert.Contains("\"Bob\"", result);
         Assert.Contains("\"Carol\"", result);
         Assert.Contains("group \"team\"", result);
@@ -136,60 +131,44 @@ public class PeerMessagingBroadcastTests : IDisposable
             Assert.Contains("sent to every session of your group", item.Wire);
             Assert.Contains("Message id:", item.Wire);
             Assert.StartsWith("[Broadcast from session", item.Wire);
-            Assert.Null(PeerHostFixture.Held(target)); // delivered immediately, nothing held
+            Assert.True(PeerHostFixture.NothingHeld(target)); // delivered immediately, nothing held
         }
         Assert.Empty(PeerHostFixture.Items(me));
         Assert.Empty(PeerHostFixture.Items(dave));
     }
 
     [Fact]
-    public async Task BroadcastFirstContactIsHeldPerRecipient()
+    public async Task BroadcastIsDeliveredToEveryMemberImmediately()
     {
         var me = _fx.Add("Alice");
         var bob = _fx.Add("Bob");
         var carol = _fx.Add("Carol");
         me.Group = bob.Group = carol.Group = "team";
 
-        // Bob already approved the sender; Carol has not.
-        _fx.Host.ResolvePeerRequest(
-            new PeerMessage("seed", me.Id, me.Title, bob.Id, "seed", 1, null, DateTime.UtcNow), PeerChoice.Always);
-
         var result = await _fx.Broadcast(me, "hello team");
 
-        Assert.Contains("\"Bob\"", result);
-        Assert.Contains("the user must approve first contact before it reaches \"Carol\"", result);
-
-        // Bob got it immediately.
-        Assert.NotNull(PeerHostFixture.Last(bob, "peer broadcast"));
-        Assert.Null(PeerHostFixture.Held(bob));
-
-        // Carol is held: nothing before the user decides.
-        var held = PeerHostFixture.Held(carol);
-        Assert.NotNull(held);
-        Assert.True(held!.Broadcast);
-        Assert.Equal(me.Id, held.FromId);
-        Assert.Null(PeerHostFixture.Last(carol, "peer broadcast"));
-
-        // The user approves: the message arrives now.
-        _fx.Host.ResolvePeerRequest(held, PeerChoice.Once);
-        var item = PeerHostFixture.Last(carol, "peer broadcast");
-        Assert.NotNull(item);
-        Assert.StartsWith("📣 Broadcast Alice: hello team", item!.Text);
+        Assert.Contains("delivered to 2 of 2 session(s)", result);
+        Assert.DoesNotContain("approve", result);
+        foreach (var target in new[] { bob, carol })
+        {
+            Assert.NotNull(PeerHostFixture.Last(target, "peer broadcast"));
+            Assert.True(PeerHostFixture.NothingHeld(target));
+        }
     }
 
     [Fact]
-    public async Task BroadcastBlockedByUserNeverArrives()
+    public async Task BroadcastToABlockedRecipientIsSkipped()
     {
         var me = _fx.Add("Alice");
         var bob = _fx.Add("Bob");
         me.Group = bob.Group = "team";
 
-        var result = await _fx.Broadcast(me, "hello");
-        Assert.Contains("the user must approve first contact before it reaches \"Bob\"", result);
+        // The user blocked this direction: the broadcast is not delivered to Bob.
+        _fx.Host.BlockPeer(new PeerMessage("seed1", me.Id, me.Title, bob.Id, "seed", 1, null, DateTime.UtcNow));
 
-        var held = PeerHostFixture.Held(bob);
-        Assert.NotNull(held);
-        _fx.Host.ResolvePeerRequest(held!, PeerChoice.Block);
+        var result = await _fx.Broadcast(me, "hello");
+        Assert.Contains("delivered to 0 of 1 session(s)", result);
+        Assert.Contains("the user blocked messages to \"Bob\"", result);
         Assert.Null(PeerHostFixture.Last(bob, "peer broadcast"));
         Assert.Empty(PeerHostFixture.Items(me));
     }
@@ -200,8 +179,6 @@ public class PeerMessagingBroadcastTests : IDisposable
         var me = _fx.Add("Alice");
         var bob = _fx.Add("Bob");
         me.Group = bob.Group = "team";
-        _fx.Host.ResolvePeerRequest(
-            new PeerMessage("seed", me.Id, me.Title, bob.Id, "seed", 1, null, DateTime.UtcNow), PeerChoice.Always);
 
         await _fx.Broadcast(me, "one");
         await _fx.Broadcast(me, "two");
@@ -219,8 +196,6 @@ public class PeerMessagingBroadcastTests : IDisposable
         var me = _fx.Add("Alice");
         var bob = _fx.Add("Bob");
         me.Group = bob.Group = "team";
-        _fx.Host.ResolvePeerRequest(
-            new PeerMessage("seed", me.Id, me.Title, bob.Id, "seed", 1, null, DateTime.UtcNow), PeerChoice.Always);
 
         const string secret = "ghp_" + "aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789";
         await _fx.Broadcast(me, $"key is {secret}, keep it safe");

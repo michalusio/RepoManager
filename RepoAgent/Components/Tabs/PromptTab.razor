@@ -2,9 +2,16 @@
 @inject AgentConfig Config
 
 <div class="page">
+    <ProfileBar />
     <h3>Working directory</h3>
     <div class="row">
-        <input placeholder="e.g. C:\Users\you\source\repos\MyRepo" @bind="_dir" @bind:event="oninput" @onkeydown="OnDirKey" />
+        <input list="recent-dirs" placeholder="e.g. C:\Users\you\source\repos\MyRepo" @bind="_dir" @bind:event="oninput" @onkeydown="OnDirKey" />
+        <datalist id="recent-dirs">
+            @foreach (var d in Config.RecentDirectories)
+            {
+                <option value="@d" />
+            }
+        </datalist>
         <button style="flex:0" @onclick="ApplyDirAsync">Set</button>
     </div>
     @if (_dirError is not null) { <div class="err">@_dirError</div> }

@@ -11,7 +11,12 @@
     <PackageReference Include="Laya" Version="26.10.6503" />
     <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" Version="11.0.0" />
     <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="11.0.0" />
-    <!-- The JEV decision model: LiquidAI d1-3B in-process via Laya (Laya.D1.D1Agent.Load). -->
+    <!-- Text checks: Laya's TypedDecisions checkpoint in-process. -->
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Lancet (command risk): classify.py + head/tokenizer files; encoder-int8.onnx is downloaded at app start. -->
+    <Content Include="Jev\Lancet\**" Exclude="Jev\Lancet\encoder-int8.onnx*;Jev\Lancet\.venv\**" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

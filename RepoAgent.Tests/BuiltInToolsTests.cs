@@ -1,5 +1,6 @@
 using Microsoft.Extensions.AI;
 using RepoAgent.Agent;
+using RepoAgent.Shared.Jev;
 using Xunit;
 
 namespace RepoAgent.Tests;
@@ -120,6 +121,73 @@ public class BuiltInToolsTests
     }
 
     [Fact]
+    public void IdenticalRepeatReadIsAStubUnlessForcedOrChanged()
+    {
+        using var fx = new ToolsFixture();
+        fx.WriteFile("a.txt", "one\ntwo");
+        Assert.Contains("one", fx.Tools.Read("a.txt"));
+        Assert.Contains("unchanged since your last Read", fx.Tools.Read("a.txt"));
+        Assert.Contains("one", fx.Tools.Read("a.txt", force: true));
+        Assert.Contains("two", fx.Tools.Read("a.txt", offset: 2)); // a different range is not a repeat
+        fx.WriteFile("a.txt", "one\nthree");
+        Assert.Contains("three", fx.Tools.Read("a.txt", offset: 2));
+    }
+
+    [Fact]
+    public void OutlineListsDeclarationsWithLineNumbers()
+    {
+        using var fx = new ToolsFixture();
+        fx.WriteFile("c.cs", "namespace N;\npublic class C\n{\n    private int x;\n    public void Go(int a)\n    {\n        x = a;\n    }\n}");
+        var r = fx.Tools.Read("c.cs", outline: true);
+        Assert.Contains("1\tnamespace N;", r);
+        Assert.Contains("2\tpublic class C", r);
+        Assert.Contains("5\t    public void Go(int a)", r);
+        Assert.DoesNotContain("x = a;", r);
+    }
+
+    [Fact]
+    public void GrepFilesAndCountModes()
+    {
+        using var fx = new ToolsFixture();
+        fx.WriteFile("a.txt", "foo\nfoo\nbar");
+        fx.WriteFile("b.txt", "bar");
+        Assert.Equal("a.txt", fx.Tools.Grep("foo", output_mode: "files").Trim());
+        Assert.Equal("a.txt: 2", fx.Tools.Grep("foo", output_mode: "count").Trim());
+    }
+
+    [Fact]
+    public void GlobTreeSummarizesFoldersWithCounts()
+    {
+        using var fx = new ToolsFixture();
+        fx.WriteFile("top.txt", "x");
+        fx.WriteFile("src/a/one.cs", "x");
+        fx.WriteFile("src/a/two.cs", "x");
+        fx.WriteFile("src/deep/er/er/f.cs", "x");
+        var r = fx.Tools.Glob(tree: true, depth: 2).Replace("\r", "");
+        Assert.Contains("top.txt", r);
+        Assert.Contains("src/ (3 files)", r);
+        Assert.Contains("a/ (2 files)", r);
+        Assert.Contains("one.cs, two.cs", r);
+        Assert.DoesNotContain("f.cs", r); // below the depth limit: only counted
+    }
+
+    [Fact]
+    public void BatchedEditAppliesAllOrNothing()
+    {
+        using var fx = new ToolsFixture();
+        fx.WriteFile("e.txt", "alpha\nbeta\ngamma");
+        fx.Tools.Read("e.txt");
+        var bad = fx.Tools.Edit("e.txt", edits: [new() { OldString = "alpha", NewString = "A" }, new() { OldString = "missing", NewString = "M" }]);
+        Assert.Contains("edit 2 of 2", bad);
+        Assert.Contains("alpha", fx.Tools.Read("e.txt", force: true));
+        var ok = fx.Tools.Edit("e.txt", edits: [new() { OldString = "alpha", NewString = "A" }, new() { OldString = "gamma", NewString = "G" }]);
+        Assert.Contains("2 replacements", ok);
+        var r = fx.Tools.Read("e.txt", force: true);
+        Assert.Contains("A\n", r.Replace("\r", ""));
+        Assert.Contains("G", r);
+    }
+
+    [Fact]
     public void TruncationMessageAppearsPastMaxReadChars()
     {
         using var fx = new ToolsFixture();
@@ -127,7 +195,7 @@ public class BuiltInToolsTests
         fx.WriteFile("big.txt", line + "\n" + line + "\n" + line);
 
         var result = fx.Tools.Read("big.txt");
-        Assert.Contains("[lines 1-2 of 3; call Read again with offset=3 for more]", result);
+        Assert.Contains("[lines 1-1 of 3; call Read again with offset=2 for more]", result);
     }
 
     [Fact]
@@ -229,10 +297,68 @@ public class BuiltInToolsTests
         Assert.Equal("Error: that path is a directory (use Glob).", fx.Tools.Read("sub"));
     }
 
+    // ------------------------------------------------- symlink escape
+
+    [Fact]
+    public void SymlinkPointingOutsideWorkingDirectoryIsRefused()
+    {
+        using var fx = new ToolsFixture();
+        using var outside = new TempDir();
+        var target = outside.WriteFile("o.txt", "outside");
+        var link = Path.Combine(fx.WorkDir, "link.txt");
+        try
+        {
+            File.CreateSymbolicLink(link, target);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            return; // symlink creation needs developer mode / admin on Windows; nothing to test here
+        }
+
+        Assert.Equal("Error: the path is outside the working directory.", fx.Tools.Read("link.txt"));
+    }
+
+    [Fact]
+    public void SymlinkPointingInsideWorkingDirectoryIsFine()
+    {
+        using var fx = new ToolsFixture();
+        var file = fx.WriteFile("a.txt", "inside");
+        var link = Path.Combine(fx.WorkDir, "link.txt");
+        try
+        {
+            File.CreateSymbolicLink(link, file);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            return; // symlink creation needs developer mode / admin on Windows; nothing to test here
+        }
+
+        Assert.StartsWith("1\tinside", fx.Tools.Read("link.txt"));
+    }
+
+    // ------------------------------------------------- Run quoting
+
+    [Fact]
+    public async Task RunRoundTripsCommandWithEmbeddedQuotes()
+    {
+        using var fx = new ToolsFixture();
+        // A single-quoted PowerShell string containing both quote kinds; impossible to pass with -Command quoting.
+        var result = await fx.Tools.Run("Write-Output 'he said \"hi\" to me'");
+        Assert.Contains("he said \"hi\" to me", result);
+    }
+
+    [Fact]
+    public async Task RunReportsExitCode()
+    {
+        using var fx = new ToolsFixture();
+        var result = await fx.Tools.Run("exit 3");
+        Assert.Contains("[exit code 3]", result);
+    }
+
     // ------------------------------------------------- per-session behavior
 
     private static AgentSession Session(ChatHost host, AgentConfig config, string id, string title)
-        => new(id, title, null, host, config, new NullChatClient(), TestSupport.Opts());
+        => new(id, title, null, host, config, new NullChatClient(), new TokenCounter(TestSupport.Opts()), TestSupport.Opts());
 
     private sealed class NullChatClient : IChatClient
     {
@@ -249,7 +375,7 @@ public class BuiltInToolsTests
     {
         using var fx = new ToolsFixture();
         fx.WriteFile("a.txt", "hello world");
-        var host = new ChatHost(fx.Config, new NullChatClient(), TestSupport.Opts());
+        var host = new ChatHost(fx.Config, new NullChatClient(), new TokenCounter(TestSupport.Opts()), TestSupport.Opts());
 
         var s1 = Session(host, fx.Config, "s1", "Alice");
         var s2 = Session(host, fx.Config, "s2", "Bob");
@@ -268,7 +394,7 @@ public class BuiltInToolsTests
     {
         using var fx = new ToolsFixture();
         fx.WriteFile("a.txt", "hello world");
-        var host = new ChatHost(fx.Config, new NullChatClient(), TestSupport.Opts());
+        var host = new ChatHost(fx.Config, new NullChatClient(), new TokenCounter(TestSupport.Opts()), TestSupport.Opts());
 
         var s1 = Session(host, fx.Config, "s1", "Alice");
         var s2 = Session(host, fx.Config, "s2", "Bob");
@@ -290,7 +416,7 @@ public class BuiltInToolsTests
     {
         using var fx = new ToolsFixture();
         fx.WriteFile("a.txt", "hello world");
-        var host = new ChatHost(fx.Config, new NullChatClient(), TestSupport.Opts());
+        var host = new ChatHost(fx.Config, new NullChatClient(), new TokenCounter(TestSupport.Opts()), TestSupport.Opts());
         var s1 = Session(host, fx.Config, "s1", "Alice");
 
         SessionContext.Current = s1;

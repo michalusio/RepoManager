@@ -18,7 +18,7 @@ public class TokenCounterTests
     public void CountOfNullOrEmptyIsZero()
     {
         var c = Counter(chat => chat.Provider = "Ollama");
-        Assert.Equal(0, c.Count(null));
+        Assert.Equal(0, c.Count((string?)null));
         Assert.Equal(0, c.Count(""));
     }
 
@@ -33,18 +33,21 @@ public class TokenCounterTests
     [InlineData("abcdefgh", 2)]
     public void EstimateFallbackIsRoundedUpQuarterOfLength(string text, int expected)
     {
-        var c = Counter(chat => chat.Provider = "Ollama"); // no tokenizer -> estimate
-        Assert.False(c.IsExact);
-        Assert.Equal(expected, c.Count(text));
+        // Estimate applies while no tokenizer is ready (Hugging Face download in flight) or if none is found.
+        Assert.Equal(expected, TokenCounter.Estimate(text));
     }
 
     [Fact]
-    public void OllamaProviderReportsNoTokenizer()
+    public void OllamaModelUsesCl100kEstimate()
     {
-        var c = Counter(chat => chat.Provider = "Ollama");
-        Assert.False(c.IsExact);
-        Assert.Contains("No tokenizer for Ollama", c.Error);
-        Assert.Equal("", c.Source);
+        var c = Counter(chat =>
+        {
+            chat.Provider = "Ollama";
+            chat.Model = "llama3.2:latest";
+        });
+        Assert.True(c.IsExact); // cl100k_base approximation
+        Assert.Equal("estimated (cl100k)", c.Source);
+        Assert.Null(c.Error);
     }
 
     [Fact]
@@ -80,14 +83,15 @@ public class TokenCounterTests
     [Theory]
     [InlineData("gpt-4o")]
     [InlineData("foo")]
-    public void NonHuggingFaceModelIdSetsError(string model)
+    public void NonHuggingFaceModelUsesCl100kEstimate(string model)
     {
         var c = Counter(chat =>
         {
             chat.Endpoint = "https://llm.example.com/v1";
             chat.Model = model;
         });
-        Assert.False(c.IsExact);
-        Assert.Contains("Hugging Face", c.Error);
+        Assert.True(c.IsExact);
+        Assert.Equal("estimated (cl100k)", c.Source);
+        Assert.Null(c.Error);
     }
 }

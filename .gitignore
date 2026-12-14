@@ -4,3 +4,7 @@ obj/
 *.user
 appsettings.*.local.json
 /RepoAgent/agent-settings.json
+
+# Lancet model weights are downloaded on app start (see LancetClassifier)
+RepoAgent.Shared/Jev/Lancet/encoder-int8.onnx
+RepoAgent.Shared/Jev/Lancet/.venv/

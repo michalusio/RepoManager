@@ -24,6 +24,10 @@ public sealed class ChatOptions
     public int ToolMaxTimeoutSeconds { get; set; } = 900;
     /// <summary>Model requests allowed per turn before the agent pauses and offers Continue. 0 = no limit.</summary>
     public int MaxModelRequestsPerTurn { get; set; } = 100;
+    /// <summary>MCP tools are not sent as tool definitions: the agent finds them with ToolSearch (schemas arrive in the conversation) and runs them through CallTool.</summary>
+    public bool DeferMcpTools { get; set; } = true;
     /// <summary>Context window of the chat model, for the usage bar in the UI.</summary>
     public int ContextWindowTokens { get; set; } = 1_000_000;
+    /// <summary>When the history exceeds this many tokens, older turns are summarized into a recap and the recent ones kept. 0 = never compact.</summary>
+    public int ContextTokenBudget { get; set; } = 100_000;
 }

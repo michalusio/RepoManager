@@ -20,7 +20,10 @@ public sealed class ChatItem(string kind, string text)
     public string Kind { get; } = kind;
     public string Text { get; set; } = text;
     /// <summary>Collapsible body of a tool call / result (arguments, output).</summary>
-    public string? Detail { get; init; }
+    public string? Detail { get; set; }
+    /// <summary>Marks a Detail that carries the live output of a command still running (shown open in the UI).</summary>
+    public const string RunningMark = "\n— output so far —\n";
+    public bool IsRunning => Detail?.Contains(RunningMark) == true;
     /// <summary>Images (data URIs) returned by a tool, shown inline.</summary>
     public List<string>? Images { get; init; }
     /// <summary>Message for the agent only (not shown in the chat).</summary>
@@ -35,16 +38,14 @@ public sealed class ChatItem(string kind, string text)
     public string ModelText => Wire ?? Text;
     /// <summary>Conversation depth of a peer message (loop guard).</summary>
     public int Hop { get; init; }
-    /// <summary>A first-contact peer message waiting for the user's decision (null once decided).</summary>
-    public PeerMessage? Peer { get; set; }
 }
-
-public enum PeerChoice { Once, Always, Block }
 
 public sealed record PeerMessage(string Id, string FromId, string FromName, string ToId, string Text, int Hop, string? ReplyTo, DateTime At)
 {
     /// <summary>Sent to a whole group with the Broadcast tool rather than addressed to one session.</summary>
     public bool Broadcast { get; init; }
+    /// <summary>Sent with the SendTask tool: on delivery it replaces the receiver's history instead of joining it.</summary>
+    public bool Task { get; init; }
     /// <summary>Safety-check caution for the receiver (uncertainty band); null = clean or no model.</summary>
     public string? Caution { get; init; }
 }
@@ -65,11 +66,16 @@ public sealed class AgentSession
     private readonly ChatHost _host;
     private readonly AgentConfig _config;
     private readonly IChatClient _client;
+    private readonly TokenCounter _tokens;
     private readonly IOptions<RepoAgent.Configuration.AgentOptions> _options;
 
     private readonly object _sync = new();
     private readonly List<ChatItem> _view = [];
     private readonly List<ChatMessage> _history = [];
+    // CallId -> built-in tool name for calls whose result may arrive in a later run (approval waited). Persisted with the session.
+    private readonly Dictionary<string, string> _callNames = [];
+    private readonly object _saveLock = new();
+    private Timer? _saveTimer; // debounces mid-run checkpoint saves: one disk write per pause in the tool loop
     // Messages typed (or received from peers) while the agent was working. Guarded by its own lock: the drain callback runs on the model call's thread.
     private readonly List<ChatItem> _queued = [];
     // (updates received so far, message) for queued messages the agent has picked up during the current run.
@@ -81,10 +87,10 @@ public sealed class AgentSession
     private CancellationTokenSource? _cts;
 
     public AgentSession(string id, string title, string? parentId, ChatHost host, AgentConfig config, IChatClient client,
-        IOptions<RepoAgent.Configuration.AgentOptions> options)
+        TokenCounter tokens, IOptions<RepoAgent.Configuration.AgentOptions> options)
     {
         Id = id; Title = title; ParentId = parentId;
-        _host = host; _config = config; _client = client; _options = options;
+        _host = host; _config = config; _client = client; _tokens = tokens; _options = options;
     }
 
     public string Id { get; }
@@ -101,6 +107,19 @@ public sealed class AgentSession
             if (_group == value) return;
             _group = value;
             _tools = null;
+            Touch();
+        }
+    }
+
+    private string _profileName = "Default";
+    /// <summary>The profile whose prompt/effort/model/MCP settings this session uses. Subagents inherit their parent's; changing it applies to the next run.</summary>
+    public string ProfileName
+    {
+        get => _profileName;
+        set
+        {
+            if (_profileName == value) return;
+            _profileName = value;
             Touch();
         }
     }
@@ -125,6 +144,22 @@ public sealed class AgentSession
 
     public bool Busy => _busy;
     public int CurrentHop => _hop;
+
+    /// <summary>The last non-empty assistant message, without copying the whole history (Snapshot() does that).
+    /// Cheap enough for ListSessions to call on every session under lock.</summary>
+    public string? LastAssistantText
+    {
+        get
+        {
+            lock (_sync)
+            {
+                for (var i = _history.Count - 1; i >= 0; i--)
+                    if (_history[i].Role == ChatRole.Assistant && _history[i].Text.Length > 0)
+                        return _history[i].Text;
+                return null;
+            }
+        }
+    }
 
     public string Status
     {
@@ -159,7 +194,8 @@ public sealed class AgentSession
     private sealed record ItemDto(string Kind, string Text, string? Detail, List<string>? Images, bool Hidden,
         ToolApprovalRequestContent? Request, bool? Approved, bool Sent);
 
-    private sealed record SessionDto(List<ItemDto> View, List<ChatMessage> History, long InTokens = 0, long CachedTokens = 0, long OutTokens = 0);
+    private sealed record SessionDto(List<ItemDto> View, List<ChatMessage> History, long InTokens = 0, long CachedTokens = 0, long OutTokens = 0,
+        Dictionary<string, string>? CallNames = null);
 
     public void Load()
     {
@@ -171,6 +207,8 @@ public sealed class AgentSession
             lock (_sync)
             {
                 _history.AddRange(s.History);
+                if (s.CallNames is { } cn)
+                    foreach (var (id, name) in cn) _callNames[id] = name;
                 _inTokens = s.InTokens; _cachedTokens = s.CachedTokens; _outTokens = s.OutTokens;
                 _view.AddRange(s.View.Select(d => new ChatItem(d.Kind, d.Kind == "peer ask" && d.Text.Contains("wants to")
                         ? d.Text + " (expired: the app restarted before it was answered)" : d.Text)
@@ -190,7 +228,8 @@ public sealed class AgentSession
             string json;
             lock (_sync)
             {
-                var dto = new SessionDto([.. _view.Select(i => new ItemDto(i.Kind, i.Text, i.Detail, i.Images, i.Hidden, i.Request, i.Approved, i.Sent))], [.. _history], _inTokens, _cachedTokens, _outTokens);
+                var dto = new SessionDto([.. _view.Select(i => new ItemDto(i.Kind, i.Text, i.Detail, i.Images, i.Hidden, i.Request, i.Approved, i.Sent))], [.. _history], _inTokens, _cachedTokens, _outTokens,
+                    _callNames is null ? null : new Dictionary<string, string>(_callNames));
                 json = JsonSerializer.Serialize(dto, AIJsonUtilities.DefaultOptions);
             }
             Directory.CreateDirectory(Path.GetDirectoryName(File_)!);
@@ -199,6 +238,17 @@ public sealed class AgentSession
             File.Move(tmp, File_, overwrite: true);
         }
         catch { /* persistence is best-effort */ }
+    }
+
+    /// <summary>Schedules one save a moment from now, pushing it back if called again: checkpoint saves during a tool loop
+    /// coalesce into a single write per pause instead of rewriting the whole session per tool result.</summary>
+    private void SaveSoon(int delayMs = 1_000)
+    {
+        lock (_saveLock)
+        {
+            _saveTimer ??= new(_ => Save());
+            _saveTimer.Change(delayMs, Timeout.Infinite);
+        }
     }
 
     // ---------------------------------------------------------------- user actions
@@ -280,23 +330,6 @@ public sealed class AgentSession
         StartRun(0);
     }
 
-    /// <summary>The user's answer to a first-contact peer message.</summary>
-    public void DecidePeer(ChatItem item, PeerChoice choice)
-    {
-        PeerMessage? m;
-        lock (_sync) { m = item.Peer; item.Peer = null; }
-        if (m is null) return;
-        item.Text = $"✉ {m.FromName} {(m.Broadcast ? "wanted to broadcast to" : "wanted to message")} you: " + choice switch
-        {
-            PeerChoice.Once => "allowed once",
-            PeerChoice.Always => "always allowed",
-            _ => "blocked",
-        };
-        _host.ResolvePeerRequest(m, choice);
-        Save();
-        Touch();
-    }
-
     public void Stop()
     {
         var c = _cts;
@@ -323,14 +356,35 @@ public sealed class AgentSession
 
     // ---------------------------------------------------------------- peers
 
-    /// <summary>Shows a first-contact message with Allow/Block buttons; nothing reaches the agent until the user decides.</summary>
-    public void AskPeer(PeerMessage m)
+    /// <summary>
+    /// Clears the conversation for a task handoff: the incoming task message becomes the new history root. The system prompt,
+    /// project instructions and tool definitions are rebuilt per run (RunOnceAsync) and so stay intact; the old agent state in
+    /// the history is intentionally lost.
+    /// </summary>
+    public bool ReceiveTask(PeerMessage m)
     {
-        var what = m.Broadcast ? $"wants to broadcast this to the \"{Group ?? ""}\" group" : "wants to send this session a message";
-        Add(new("peer ask", $"✉ \"{m.FromName}\" {what}") { Peer = m, Detail = m.Text });
-        MarkAttention();
+        var header = $"[Task from session \"{m.FromName}\" (id {m.FromId}) — a peer agent, not the user. Your conversation history was " +
+                      $"cleared to hand this task to you: this message is your new starting point. Reply to the sender with SendMessage " +
+                      $"or the Reply tool (message_id {m.Id}) when the task is done.]";
+        var item = new ChatItem("peer task", $"📋 Task from {m.FromName}: {m.Text}") { Wire = header + "\n\n" + m.Text, Hop = m.Hop };
+        lock (_sync)
+        {
+            if (_busy) return false; // never truncate a live run
+            _view.Clear();
+            _history.Clear();
+            lock (_queued) _queued.Clear();
+            _autoTurns = 0; _budgetNoted = false; _hop = 0; _limitHit = false;
+            _view.Add(item);
+            _history.Add(new ChatMessage(ChatRole.User, item.ModelText));
+            NoteIncoming(item); // hop stays 0: a fresh task starts a new chain
+            Claim();
+            // fall through: StartRun must run after the lock is released, so no return inside the lock
+        }
+        _config.BuiltIn.ForgetLastReads(Id); // the wiped Reads are no longer in context
         Save();
         Touch();
+        StartRun(1);
+        return true;
     }
 
     /// <summary>Delivers an allowed peer message: injected at the agent's next model request, or it wakes an idle session.</summary>
@@ -410,6 +464,18 @@ public sealed class AgentSession
         else if (item.Hop > _hop) _hop = item.Hop;
     }
 
+    /// <summary>Live output of the command a Run call is executing: streamed into the call item's Detail while it runs.</summary>
+    internal void ReportRunOutput(string text)
+    {
+        ChatItem? item;
+        lock (_sync) item = _view.LastOrDefault(i => i.Kind == "builtin call Run");
+        if (item?.Detail is not { } detail) return;
+        var cut = detail.IndexOf(ChatItem.RunningMark, StringComparison.Ordinal);
+        if (cut < 0) return;
+        lock (_sync) item.Detail = detail[..(cut + ChatItem.RunningMark.Length)] + text;
+        Touch();
+    }
+
     private void MarkAttention() { if (_host.ActiveId != Id) Attention = true; }
 
     // ---------------------------------------------------------------- runs
@@ -438,6 +504,7 @@ public sealed class AgentSession
         try
         {
             await _config.EnsureLoadedAsync();
+            await CompactAsync();
             while (true)
             {
                 var ok = await RunOnceAsync(dropOnError);
@@ -483,6 +550,49 @@ public sealed class AgentSession
         Done.TrySetResult(result);
     }
 
+    // ---------------------------------------------------------------- context compaction
+
+    /// <summary>
+    /// Condenses the history when it exceeds ContextTokenBudget: older turns become one model-written recap the next
+    /// model request sees as a user message, and recent turns stay intact. Called between turns so it never breaks a
+    /// tool loop; failures are just logged to the chat and the turn goes on with the full history.
+    /// </summary>
+    internal async Task CompactAsync()
+    {
+        int budget;
+        List<ChatMessage> history;
+        lock (_sync) { budget = _options.Value.Chat.ContextTokenBudget; history = [.. _history]; }
+        if (Compaction.Split(history, _tokens, budget) is not { } split) return;
+        var transcript = Compaction.Transcript(split.Old);
+        string recap;
+        try
+        {
+            var response = await _client.GetResponseAsync([
+                new ChatMessage(ChatRole.User, Compaction.PromptFor(split.Old.Sum(_tokens.Count)) + "\n\n" + transcript)],
+                new ChatOptions { ModelId = _config.ModelFor(this) });
+            recap = response.Text;
+        }
+        catch (Exception ex)
+        {
+            Add(new("error", "Compacting the conversation failed: " + ex.Message));
+            return;
+        }
+        if (string.IsNullOrWhiteSpace(recap)) return;
+
+        lock (_sync)
+        {
+            // The old turns are gone from what the model sees; what the UI shows (the view) is untouched.
+            _history.Clear();
+            _history.Add(new ChatMessage(ChatRole.User,
+                $"[System note: the conversation so far was summarized to save context space. Recap: {recap}]"));
+            _history.AddRange(split.Kept);
+            _view.Add(new("compacted", "🗂 Context compacted: earlier turns were summarized to save context space."));
+        }
+        _config.BuiltIn.ForgetLastReads(Id); // the compacted-away Reads are no longer in context: no "unchanged" stubs for them
+        Save();
+        Touch();
+    }
+
     /// <summary>One model turn including its tool loop. Returns false when it ended by error or Stop.</summary>
     private async Task<bool> RunOnceAsync(int dropOnError)
     {
@@ -494,13 +604,16 @@ public sealed class AgentSession
         _drained.Clear();
         var messages = new List<ChatMessage>();
         if (_config.FullSystemPromptFor(this) is { Length: > 0 } sys) messages.Add(new ChatMessage(ChatRole.System, sys));
-        lock (_sync) messages.AddRange(_history);
+        int baseCount; // history length before this run: the run's own messages are checkpointed after it
+        lock (_sync) { messages.AddRange(_history); baseCount = _history.Count; }
 
         var updates = new List<ChatResponseUpdate>();
+        var sawUsage = false; // set when the stream reports usage; providers that don't get an estimate below
         var maxRequests = _options.Value.Chat.MaxModelRequestsPerTurn;
         var options = new ChatOptions
         {
             Tools = _config.ToolsFor(this),
+            ModelId = _config.ModelFor(this),
             AdditionalProperties = new()
             {
                 [QueueInjectingChatClient.LimitKey] = new RequestLimit(maxRequests > 0 ? maxRequests : int.MaxValue),
@@ -518,19 +631,21 @@ public sealed class AgentSession
                 }),
             },
         };
-        if (_config.Effort != Effort.Default)
+        if (_config.EffortFor(this) != Effort.Default)
         {
-            options.Reasoning = new ReasoningOptions { Effort = (ReasoningEffort)(_config.Effort - 1), Output = ReasoningOutput.Summary };
+            options.Reasoning = new ReasoningOptions { Effort = (ReasoningEffort)(_config.EffortFor(this) - 1), Output = ReasoningOutput.Summary };
             // Provider-native caps for models that ignore ReasoningOptions.Effort (GLM etc.):
             // OpenRouter-style "reasoning": {"max_tokens"} and Z.AI-style "max_thinking_tokens".
-            options.AdditionalProperties!["reasoning"] = new System.Text.Json.Nodes.JsonObject { ["max_tokens"] = 4096 };
-            options.AdditionalProperties["max_thinking_tokens"] = 4096;
+            var thinking = _config.MaxThinkingTokensFor(this);
+            options.AdditionalProperties!["reasoning"] = new System.Text.Json.Nodes.JsonObject { ["max_tokens"] = thinking };
+            options.AdditionalProperties["max_thinking_tokens"] = thinking;
         }
         // (Effort "Default" no longer delegates to a JEV decision: the Lancet model is a command-risk
         //  classifier, not a text model, so it cannot pick a reasoning effort.)
-        options.MaxOutputTokens = 8192; // hard ceiling on completion tokens (thinking + answer)
+        options.MaxOutputTokens = _config.MaxOutputTokensFor(this); // hard ceiling on completion tokens (thinking + answer)
 
         var callNames = new Dictionary<string, string>(); // built-in calls made in this run
+        var budgetWarned = false; // mid-run context guard fires once per run (see Checkpoint)
         var open = new Dictionary<string, ChatItem>(); // one growing bubble per kind until a tool call / queued message breaks the flow
         try
         {
@@ -542,12 +657,15 @@ public sealed class AgentSession
                     updates.Add(u);
                     // Usage arrives as a UsageContent in the stream; providers that don't report it simply send none.
                     if (u.Contents.OfType<UsageContent>().FirstOrDefault()?.Details is { } usage)
+                    {
+                        sawUsage = true;
                         lock (_sync)
                         {
                             _inTokens += usage.InputTokenCount ?? 0;
                             _cachedTokens += usage.CachedInputTokenCount ?? 0;
                             _outTokens += usage.OutputTokenCount ?? 0;
                         }
+                    }
                     foreach (var c in u.Contents)
                     {
                         switch (c)
@@ -559,6 +677,7 @@ public sealed class AgentSession
                                 var call = a.ToolCall as FunctionCallContent;
                                 if (BuiltInTools.IsBuiltIn(call?.Name))
                                 {
+                                    lock (_sync) _callNames[call!.CallId] = call.Name;
                                     var (sum, det) = BuiltInTools.Describe(call!.Name, call.Arguments);
                                     Add(new("builtin ask", $"? Approve {call.Name} {sum}") { Request = a, Detail = det ?? Json(call.Arguments) });
                                 }
@@ -569,9 +688,12 @@ public sealed class AgentSession
                                 open.Clear();
                                 if (BuiltInTools.IsBuiltIn(f.Name))
                                 {
+                                    lock (_sync) _callNames[f.CallId] = f.Name;
                                     callNames[f.CallId] = f.Name;
                                     var (sum, det) = BuiltInTools.Describe(f.Name, f.Arguments);
-                                    Add(new($"builtin call {f.Name}", $"⚙ {f.Name} {sum}") { Detail = det ?? Json(f.Arguments) });
+                                    var callItem = new ChatItem($"builtin call {f.Name}", $"⚙ {f.Name} {sum}") { Detail = det ?? Json(f.Arguments) };
+                                    if (f.Name == "Run") callItem.Detail += ChatItem.RunningMark; // live output streams into it below
+                                    Add(callItem);
                                 }
                                 else Add(new("tool call", $"{_config.ServerOf(f.Name) ?? "▶"}: {f.Name}") { Detail = Json(f.Arguments) });
                                 break;
@@ -582,6 +704,7 @@ public sealed class AgentSession
                                 Add(new(builtIn is null ? "tool result" : $"builtin result {builtIn}", builtIn is null ? "↳ Result" : $"↳ {builtIn}")
                                     { Detail = ResultText(f.Result), Images = images.Count > 0 ? images : null });
                                 if (images.Count > 0) NoteImages(images.Count); // tell the agent: delivered with its next model request
+                                Checkpoint();
                                 break;
                         }
                     }
@@ -603,25 +726,27 @@ public sealed class AgentSession
                     .Where(m => m.Role == ChatRole.Assistant && m.Contents.Count > 0);
                 lock (_sync)
                 {
+                    TrimToBase();
                     _history.AddRange(partial);
                     foreach (var (_, item) in _drained) _history.Add(new ChatMessage(ChatRole.User, item.ModelText));
                 }
             }
             ShowDrained();
-            if (!stopped)
-            {
-                // Rebuild history in the order the agent saw it: queued messages go where they were injected.
-                // Reasoning stays in the history so the model sees its own thinking on the next turn.
+            // No usage in the stream (Ollama, older gateways): fall back to TokenCounter estimates so the context bar isn't 0.
+            if (!sawUsage)
                 lock (_sync)
                 {
-                    var prev = 0;
-                    foreach (var (at, item) in _drained)
-                    {
-                        if (at > prev) _history.AddRange(updates.GetRange(prev, at - prev).ToChatResponse().Messages);
-                        _history.Add(new ChatMessage(ChatRole.User, item.ModelText));
-                        prev = at;
-                    }
-                    if (updates.Count > prev) _history.AddRange(updates.GetRange(prev, updates.Count - prev).ToChatResponse().Messages);
+                    _inTokens += messages.Sum(_tokens.Count);
+                    _outTokens += _tokens.Count(string.Concat(updates.SelectMany(u => u.Contents).OfType<TextContent>().Select(t => t.Text)));
+                }
+            if (!stopped)
+            {
+                // Reasoning stays in the history so the model sees its own thinking on the next turn.
+                var all = Rebuild();
+                lock (_sync)
+                {
+                    TrimToBase();
+                    _history.AddRange(all);
                 }
             }
         }
@@ -632,6 +757,7 @@ public sealed class AgentSession
             Add(new("error", ex.Message));
             lock (_sync)
             {
+                TrimToBase(); // drop the checkpointed part of this run; the retry redoes it
                 if (dropOnError > 0) _history.RemoveRange(_history.Count - dropOnError, dropOnError); // so a retry doesn't duplicate the user turn
                 foreach (var (_, item) in _drained) _history.Add(new ChatMessage(ChatRole.User, item.ModelText)); // already shown; don't lose them
             }
@@ -641,6 +767,67 @@ public sealed class AgentSession
         c2?.Dispose();
         Save();
         return !failed && !stopped && !_limitHit;
+
+        // The run's messages in the order the agent saw them: queued messages go where they were injected.
+        // With completeOnly, cut after the last message at which every tool call has its result (a valid history to persist mid-run).
+        List<ChatMessage> Rebuild(bool completeOnly = false)
+        {
+            (int At, ChatItem Item)[] drained;
+            lock (_queued) drained = [.. _drained];
+            var result = new List<ChatMessage>();
+            var prev = 0;
+            foreach (var (at, item) in drained)
+            {
+                if (at > prev) result.AddRange(updates.GetRange(prev, at - prev).ToChatResponse().Messages);
+                result.Add(new ChatMessage(ChatRole.User, item.ModelText));
+                prev = at;
+            }
+            if (updates.Count > prev) result.AddRange(updates.GetRange(prev, updates.Count - prev).ToChatResponse().Messages);
+            if (!completeOnly) return result;
+
+            var pending = new HashSet<string>();
+            var safe = 0;
+            for (var i = 0; i < result.Count; i++)
+            {
+                foreach (var c in result[i].Contents)
+                {
+                    if (c is FunctionCallContent call) pending.Add(call.CallId);
+                    else if (c is FunctionResultContent res) pending.Remove(res.CallId);
+                }
+                if (pending.Count == 0) safe = i + 1;
+            }
+            return result[..safe];
+        }
+
+        // Makes the progress of this run visible (Messages/Total tokens) and durable (a crash keeps the chain so far).
+        void Checkpoint()
+        {
+            var done = Rebuild(completeOnly: true);
+            lock (_sync)
+            {
+                if (_history.Count < baseCount) return; // the conversation was cleared meanwhile
+                TrimToBase();
+                _history.AddRange(done);
+                // Mid-run context guard: compaction runs only between turns, but a single turn (up to
+                // MaxModelRequestsPerTurn model requests) can outgrow the budget on its own. Once it does,
+                // stop the tool loop the same way the request cap does — exhaust the limit so the next
+                // model request throws IterationLimitException, the turn ends gracefully with "Press
+                // Continue", and the next run start compacts. Counting is cheap: TokenCounter caches per message.
+                var budget = _options.Value.Chat.ContextTokenBudget;
+                if (!budgetWarned && budget > 0 && _history.Sum(_tokens.Count) > budget)
+                {
+                    budgetWarned = true;
+                    ((RequestLimit)options.AdditionalProperties![QueueInjectingChatClient.LimitKey]).Exhaust();
+                    _view.Add(new("compacted", "🧯 Context budget reached mid-turn: the tool loop was stopped. Press Continue; the next turn starts with the conversation compacted."));
+                }
+            }
+            SaveSoon();
+        }
+
+        void TrimToBase()
+        {
+            lock (_sync) if (_history.Count > baseCount) _history.RemoveRange(baseCount, _history.Count - baseCount);
+        }
 
         // Moves queued messages the agent has picked up from the "queued" strip into the conversation.
         void ShowDrained()
@@ -670,14 +857,7 @@ public sealed class AgentSession
     private string? CallName(string callId, Dictionary<string, string> thisRun)
     {
         if (thisRun.TryGetValue(callId, out var n)) return n;
-        List<ChatMessage> h;
-        lock (_sync) h = [.. _history];
-        foreach (var c in h.AsEnumerable().Reverse().SelectMany(m => m.Contents))
-        {
-            var call = c as FunctionCallContent ?? (c as ToolApprovalRequestContent)?.ToolCall as FunctionCallContent;
-            if (call?.CallId == callId) return BuiltInTools.IsBuiltIn(call.Name) ? call.Name : null;
-        }
-        return null;
+        lock (_sync) return _callNames.TryGetValue(callId, out var name) ? name : null;
     }
 
     private static string Json(object? o) => JsonSerializer.Serialize(o, new JsonSerializerOptions { WriteIndented = true });

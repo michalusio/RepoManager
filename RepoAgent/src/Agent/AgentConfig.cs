@@ -29,6 +29,38 @@ public sealed class McpServerConfig
     public string? Authorization { get; set; }
 }
 
+/// <summary>
+/// A named set of agent settings: system prompt, effort, model, built-in tool modes, file allowlists and MCP servers.
+/// Each session uses one profile (see <see cref="AgentSession.ProfileName"/>); the MCP/Prompt tabs edit a selected profile.
+/// </summary>
+public sealed class Profile
+{
+    public string Name { get; set; } = "";
+    public string SystemPrompt { get; set; } = "";
+    public Effort Effort { get; set; } = Effort.Default;
+    /// <summary>Provider-native thinking-token cap (OpenRouter "reasoning".max_tokens / Z.AI max_thinking_tokens), for models that ignore ReasoningOptions.Effort.</summary>
+    public int MaxThinkingTokens { get; set; } = 4096;
+    /// <summary>Hard ceiling on completion tokens per model request (thinking + answer).</summary>
+    public int MaxOutputTokens { get; set; } = 8192;
+    /// <summary>Model for this profile; null/empty = the default from appsettings (Agent:Chat:Model).</summary>
+    public string? Model { get; set; }
+    /// <summary>Built-in tool modes by name; tools not listed use their default mode.</summary>
+    public Dictionary<string, ToolMode> BuiltInModes { get; set; } = [];
+    /// <summary>Glob patterns the Read tool may touch; empty means everything is allowed.</summary>
+    public List<string> ReadAllowlist { get; set; } = [];
+    /// <summary>Glob patterns the Write/Edit tools may touch; empty means everything is allowed.</summary>
+    public List<string> WriteAllowlist { get; set; } = [];
+    public List<McpServerConfig> Servers { get; set; } = [];
+}
+
+/// <summary>Runtime state of one profile: its settings plus the live MCP connections.</summary>
+public sealed class ProfileState
+{
+    public required Profile Profile { get; init; }
+    private readonly List<McpConnection> _connections = [];
+    public List<McpConnection> Connections { get => _connections; }
+}
+
 public sealed class McpConnection
 {
     public required McpServerConfig Config { get; init; }
@@ -39,21 +71,25 @@ public sealed class McpConnection
 }
 
 /// <summary>
-/// Agent settings shared by the whole app (single-user tool): system prompt, effort and MCP servers, persisted to
-/// agent-settings.json, plus the live MCP connections.
+/// Agent settings shared by the whole app (single-user tool): profiles of system prompt, effort and MCP servers,
+/// persisted to agent-settings.json, plus the live MCP connections per profile. The working directory and recent
+/// directories are global (not per profile).
 /// </summary>
 public sealed class AgentConfig(IHostEnvironment env, Microsoft.Extensions.Options.IOptions<RepoAgent.Configuration.AgentOptions> options,
     RepoAgent.Shared.Jev.JevDecider? jev = null) : IAsyncDisposable
 {
-    private sealed record Persisted(string SystemPrompt, Effort Effort, List<McpServerConfig> Servers, string? WorkingDirectory = null, Dictionary<string, ToolMode>? BuiltInModes = null, string? Model = null, List<string>? ReadAllowlist = null, List<string>? WriteAllowlist = null);
+    private sealed record Persisted(string? SystemPrompt = null, Effort Effort = Effort.Default, List<McpServerConfig>? Servers = null,
+        string? WorkingDirectory = null, Dictionary<string, ToolMode>? BuiltInModes = null, string? Model = null,
+        List<string>? ReadAllowlist = null, List<string>? WriteAllowlist = null, List<string>? RecentDirectories = null,
+        List<Profile>? Profiles = null, string? EditedProfile = null);
 
     private readonly string _path = Path.Combine(env.ContentRootPath, "agent-settings.json");
-    private readonly List<McpConnection> _connections = [];
+    private readonly Dictionary<string, ProfileState> _states = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _gate = new(1, 1);
     private bool _loaded;
-    private Dictionary<string, ToolMode> _builtInModes = [];
-    private List<string> _readAllowlist = [];
-    private List<string> _writeAllowlist = [];
+    /// <summary>The profile the MCP/Prompt tabs edit. Independent of which profile each session uses.</summary>
+    private string _editedProfile = "Default";
+    private List<string> _recentDirectories = [];
     private readonly RepoAgent.Shared.Jev.JevDecider? _jev = jev;
     private BuiltInTools? _builtIn;
 
@@ -63,56 +99,173 @@ public sealed class AgentConfig(IHostEnvironment env, Microsoft.Extensions.Optio
     /// <summary>Tools the agent always has (Read, Glob, Grep, Edit, Write, Run).</summary>
     public BuiltInTools BuiltIn => _builtIn ??= new(this, options, _jev);
 
-    public ToolMode BuiltInMode(string name) => _builtInModes.TryGetValue(name, out var m) ? m : BuiltInTools.DefaultMode(name);
+    /// <summary>All profiles, in display order.</summary>
+    public IReadOnlyList<Profile> Profiles => _states.Values.Select(s => s.Profile).ToList();
 
-    public void SetBuiltInMode(string name, ToolMode mode)
+    /// <summary>The profile the MCP/Prompt tabs currently edit.</summary>
+    public string EditedProfile
     {
-        _builtInModes[name] = mode;
+        get => _editedProfile;
+        set
+        {
+            if (!_states.ContainsKey(value)) return;
+            _editedProfile = value;
+            Changed?.Invoke();
+        }
+    }
+
+    /// <summary>Adds a profile with the given name; returns null on success or an error (duplicate/blank).</summary>
+    public string? AddProfile(string name)
+    {
+        name = name.Trim();
+        if (name.Length == 0) return "The profile name is empty.";
+        if (name.Length > 40) name = name[..40];
+        if (_states.ContainsKey(name)) return $"A profile named \"{name}\" already exists.";
+        _ = DefaultState; // mutating before the first load must not drop the implicit Default profile
+        _states[name] = new ProfileState { Profile = new Profile { Name = name } };
+        _editedProfile = name;
+        Save();
+        Changed?.Invoke();
+        return null;
+    }
+
+    /// <summary>Deletes a profile (sessions on it fall back to another); the last one cannot be deleted.</summary>
+    public string? RemoveProfile(string name)
+    {
+        if (_states.Count <= 1) return "The last profile cannot be deleted.";
+        if (!_states.Remove(name)) return null;
+        if (!_states.ContainsKey(_editedProfile)) _editedProfile = _states.Keys.First();
+        Save();
+        Changed?.Invoke();
+        return null;
+    }
+
+    /// <summary>Renames a profile; the tab selection follows. Sessions follow via <see cref="ProfileRenamed"/>.</summary>
+    public string? RenameProfile(string oldName, string newName)
+    {
+        newName = newName.Trim();
+        if (newName.Length == 0) return "The profile name is empty.";
+        if (newName.Length > 40) newName = newName[..40];
+        if (!_states.TryGetValue(oldName, out var state)) return null;
+        if (_states.ContainsKey(newName)) return $"A profile named \"{newName}\" already exists.";
+        _states.Remove(oldName);
+        state.Profile.Name = newName;
+        _states[newName] = state;
+        if (string.Equals(_editedProfile, oldName, StringComparison.OrdinalIgnoreCase)) _editedProfile = newName;
+        ProfileRenamed?.Invoke(oldName, newName);
+        Save();
+        Changed?.Invoke();
+        return null;
+    }
+
+    /// <summary>Raised with (old, new) when a profile is renamed, so sessions on it can follow.</summary>
+    public event Action<string, string>? ProfileRenamed;
+
+    /// <summary>The state of the profile a session uses (its own; null/unknown falls back to the edited one).</summary>
+    public ProfileState StateFor(AgentSession? session)
+    {
+        var name = session?.ProfileName;
+        if (name is not null && _states.TryGetValue(name, out var s)) return s;
+        return EditedState;
+    }
+
+    /// <summary>The state the MCP/Prompt tabs edit.</summary>
+    public ProfileState EditedState => string.IsNullOrEmpty(_editedProfile) ? DefaultState
+        : _states.TryGetValue(_editedProfile, out var s) ? s : DefaultState;
+
+    /// <summary>Default "Default" profile, created on demand so accessors work before the first load.</summary>
+    private ProfileState DefaultState => _states.TryGetValue("Default", out var s) ? s
+        : _states.Count > 0 ? _states.Values.First()
+        : _states["Default"] = new ProfileState { Profile = new Profile { Name = "Default" } };
+
+    /// <summary>Built-in tool mode: the calling session's profile (see <see cref="SessionContext"/>), else the edited one.</summary>
+    public ToolMode BuiltInMode(string name) => BuiltInModeFor(SessionContext.Current, name);
+
+    public ToolMode BuiltInModeFor(AgentSession? session, string name)
+    {
+        var modes = StateFor(session).Profile.BuiltInModes;
+        return modes.TryGetValue(name, out var m) ? m : BuiltInTools.DefaultMode(name);
+    }
+
+    public void SetBuiltInMode(string name, ToolMode mode) => SetBuiltInModeFor(null, name, mode);
+
+    public void SetBuiltInModeFor(AgentSession? session, string name, ToolMode mode)
+    {
+        StateFor(session).Profile.BuiltInModes[name] = mode;
         Save();
         Changed?.Invoke();
     }
 
-    /// <summary>Glob patterns the Read tool may touch; empty means everything is allowed (default).</summary>
-    public IReadOnlyList<string> ReadAllowlist => _readAllowlist;
+    /// <summary>Glob patterns the Read tool may touch: the calling session's profile, else the edited one. Empty = everything is allowed (default).</summary>
+    public IReadOnlyList<string> ReadAllowlist => ReadAllowlistFor(SessionContext.Current);
 
-    /// <summary>Glob patterns the Write and Edit tools may touch; empty means everything is allowed (default).</summary>
-    public IReadOnlyList<string> WriteAllowlist => _writeAllowlist;
+    /// <summary>Glob patterns the Write and Edit tools may touch: the calling session's profile, else the edited one. Empty = everything is allowed (default).</summary>
+    public IReadOnlyList<string> WriteAllowlist => WriteAllowlistFor(SessionContext.Current);
 
-    /// <summary>Sets the Read allowlist (glob patterns, matched against '/'-separated paths relative to the working directory).</summary>
-    public void SetReadAllowlist(IEnumerable<string> patterns)
+    /// <summary>The session's Read allowlist (its profile's).</summary>
+    public IReadOnlyList<string> ReadAllowlistFor(AgentSession? session) => StateFor(session).Profile.ReadAllowlist;
+
+    /// <summary>The session's Write/Edit allowlist (its profile's).</summary>
+    public IReadOnlyList<string> WriteAllowlistFor(AgentSession? session) => StateFor(session).Profile.WriteAllowlist;
+
+    /// <summary>Sets the Read allowlist of the edited profile (glob patterns, matched against '/'-separated paths relative to the working directory).</summary>
+    public void SetReadAllowlist(IEnumerable<string> patterns) => SetReadAllowlistFor(null, patterns);
+
+    public void SetReadAllowlistFor(AgentSession? session, IEnumerable<string> patterns)
     {
-        _readAllowlist = [.. patterns];
+        StateFor(session).Profile.ReadAllowlist = [.. patterns];
         Save();
         Changed?.Invoke();
     }
 
-    /// <summary>Sets the Write/Edit allowlist (glob patterns, matched against '/'-separated paths relative to the working directory).</summary>
-    public void SetWriteAllowlist(IEnumerable<string> patterns)
+    /// <summary>Sets the Write/Edit allowlist of the edited profile.</summary>
+    public void SetWriteAllowlist(IEnumerable<string> patterns) => SetWriteAllowlistFor(null, patterns);
+
+    public void SetWriteAllowlistFor(AgentSession? session, IEnumerable<string> patterns)
     {
-        _writeAllowlist = [.. patterns];
+        StateFor(session).Profile.WriteAllowlist = [.. patterns];
         Save();
         Changed?.Invoke();
     }
 
-    public string SystemPrompt { get; set; } = "";
+    /// <summary>System prompt of the edited profile (the tabs edit one profile at a time).</summary>
+    public string SystemPrompt
+    {
+        get => EditedState.Profile.SystemPrompt;
+        set { EditedState.Profile.SystemPrompt = value; Save(); Changed?.Invoke(); }
+    }
 
-    private Effort _effort = Effort.Default;
-    /// <summary>Reasoning effort. Persisted on change (like <see cref="Model"/>) so the next run's own settings reload sees it.</summary>
+    /// <summary>Reasoning effort of the edited profile. Persisted on change (like <see cref="Model"/>) so the next run's own settings reload sees it.</summary>
     public Effort Effort
     {
-        get => _effort;
-        set { _effort = value; Save(); Changed?.Invoke(); }
+        get => EditedState.Profile.Effort;
+        set { EditedState.Profile.Effort = value; Save(); Changed?.Invoke(); }
     }
 
-    private string? _model;
+    /// <summary>The session's effort (its profile's).</summary>
+    public Effort EffortFor(AgentSession? session) => StateFor(session).Profile.Effort;
+
+    /// <summary>The session's thinking-token cap (its profile's); GLM-style providers use it when Effort is set.</summary>
+    public int MaxThinkingTokensFor(AgentSession? session) => StateFor(session).Profile.MaxThinkingTokens;
+
+    /// <summary>The session's completion-token ceiling (its profile's).</summary>
+    public int MaxOutputTokensFor(AgentSession? session) => StateFor(session).Profile.MaxOutputTokens;
+
     /// <summary>Model selected in the Prompt tab; null = the default from appsettings (Agent:Chat:Model).</summary>
     public string? Model
     {
-        get => _model;
-        set { _model = value; Save(); Changed?.Invoke(); }
+        get => EditedState.Profile.Model;
+        set { EditedState.Profile.Model = value; Save(); Changed?.Invoke(); }
     }
-    /// <summary>The model actually used by the chat client.</summary>
-    public string ActiveModel => _model is { Length: > 0 } ? _model : options.Value.Chat.Model;
+
+    /// <summary>The session's model choice (its profile's).</summary>
+    public string? ModelFor(AgentSession? session) => StateFor(session).Profile.Model;
+
+    /// <summary>The model actually used by the chat client: the session's profile model, else the configured default.</summary>
+    public string ActiveModelFor(AgentSession? session) => ModelFor(session) is { Length: > 0 } m ? m : options.Value.Chat.Model;
+
+    /// <summary>The model of the edited profile (or the default).</summary>
+    public string ActiveModel => EditedState.Profile.Model is { Length: > 0 } m ? m : options.Value.Chat.Model;
     /// <summary>Choices of the Model dropdown: the configured list (with the active model included), plus "(default)".</summary>
     public IReadOnlyList<string> ModelChoices
     {
@@ -127,6 +280,9 @@ public sealed class AgentConfig(IHostEnvironment env, Microsoft.Extensions.Optio
     /// <summary>The directory the agent works in: stdio MCP servers are started there and the prompt says so.</summary>
     public string? WorkingDirectory { get; private set; }
 
+    /// <summary>Directories the user previously activated, most recent first (max 10).</summary>
+    public IReadOnlyList<string> RecentDirectories => _recentDirectories;
+
     /// <summary>Validates and applies a directory; stdio MCP servers are restarted in it. Returns an error or null.</summary>
     public async Task<string?> SetWorkingDirectoryAsync(string? path)
     {
@@ -138,17 +294,32 @@ public sealed class AgentConfig(IHostEnvironment env, Microsoft.Extensions.Optio
         }
         if (dir == WorkingDirectory) return null;
         WorkingDirectory = dir;
-        for (var i = 0; i < _connections.Count; i++)
+        if (dir is not null)
         {
-            if (_connections[i].Config.Transport != "Stdio") continue;
-            if (_connections[i].Client is { } old) await old.DisposeAsync();
-            _connections[i] = await ConnectAsync(_connections[i].Config, dir);
+            _recentDirectories.RemoveAll(d => d.Equals(dir, StringComparison.OrdinalIgnoreCase));
+            _recentDirectories.Insert(0, dir);
+            if (_recentDirectories.Count > 10) _recentDirectories.RemoveRange(10, _recentDirectories.Count - 10);
+        }
+        foreach (var state in _states.Values)
+        {
+            for (var j = 0; j < state.Connections.Count; j++)
+            {
+                if (state.Connections[j].Config.Transport != "Stdio") continue;
+                if (state.Connections[j].Client is { } old) await old.DisposeAsync();
+                state.Connections[j] = await ConnectAsync(state.Connections[j].Config, dir);
+            }
         }
         Save();
         Changed?.Invoke();
         return null;
     }
-    public IReadOnlyList<McpConnection> Connections => _connections;
+
+    /// <summary>Connections of the edited profile.</summary>
+    public IReadOnlyList<McpConnection> Connections => EditedState.Connections;
+
+    /// <summary>Connections of a session's profile.</summary>
+    public IReadOnlyList<McpConnection> ConnectionsFor(AgentSession? session) => StateFor(session).Connections;
+
     public event Action? Changed;
 
     /// <summary>Loads saved settings and connects the saved MCP servers; safe to call repeatedly.</summary>
@@ -161,35 +332,66 @@ public sealed class AgentConfig(IHostEnvironment env, Microsoft.Extensions.Optio
             _loaded = true;
             if (File.Exists(_path) && JsonSerializer.Deserialize<Persisted>(File.ReadAllText(_path)) is { } p)
             {
-                SystemPrompt = p.SystemPrompt;
-                _effort = p.Effort; // field: loading must not re-save or raise Changed
-                _model = p.Model;
-                _builtInModes = p.BuiltInModes ?? [];
-                _readAllowlist = p.ReadAllowlist ?? [];
-                _writeAllowlist = p.WriteAllowlist ?? [];
+                _recentDirectories = p.RecentDirectories ?? [];
                 WorkingDirectory = p.WorkingDirectory is { } d && Directory.Exists(d) ? d : null;
-                foreach (var s in p.Servers) _connections.Add(await ConnectAsync(s, WorkingDirectory));
+                if (p.Profiles is { Count: > 0 })
+                {
+                    foreach (var pr in p.Profiles)
+                    {
+                        var state = new ProfileState { Profile = pr };
+                        foreach (var s in pr.Servers) state.Connections.Add(await ConnectAsync(s, WorkingDirectory));
+                        _states[pr.Name] = state;
+                    }
+                    _editedProfile = p.EditedProfile is { } e && _states.ContainsKey(e) ? e : _states.Keys.First();
+                }
+                else
+                {
+                    // Legacy file (pre-profiles): its settings become the Default profile.
+                    var legacy = new Profile
+                    {
+                        Name = "Default",
+                        SystemPrompt = p.SystemPrompt ?? "",
+                        Effort = p.Effort,
+                        Model = p.Model,
+                        BuiltInModes = p.BuiltInModes ?? [],
+                        ReadAllowlist = p.ReadAllowlist ?? [],
+                        WriteAllowlist = p.WriteAllowlist ?? [],
+                        Servers = p.Servers ?? [],
+                    };
+                    var state = new ProfileState { Profile = legacy };
+                    foreach (var s in legacy.Servers) state.Connections.Add(await ConnectAsync(s, WorkingDirectory));
+                    _states[legacy.Name] = state;
+                }
             }
+            if (_states.Count == 0) _states["Default"] = new ProfileState { Profile = new Profile { Name = "Default" } };
         }
         finally { _gate.Release(); }
         Changed?.Invoke();
     }
 
     public void Save() => File.WriteAllText(_path, JsonSerializer.Serialize(
-        new Persisted(SystemPrompt, Effort, _connections.Select(c => c.Config).ToList(), WorkingDirectory, _builtInModes, _model, _readAllowlist, _writeAllowlist),
+        new Persisted(Profiles: [.. _states.Values.Select(s => s.Profile)], EditedProfile: _editedProfile, WorkingDirectory: WorkingDirectory, RecentDirectories: _recentDirectories),
         new JsonSerializerOptions { WriteIndented = true }));
 
-    public async Task AddServerAsync(McpServerConfig config)
+    public async Task AddServerAsync(McpServerConfig config) => await AddServerForAsync(null, config);
+
+    public async Task AddServerForAsync(AgentSession? session, McpServerConfig config)
     {
+        var state = StateFor(session);
         var conn = await ConnectAsync(config, WorkingDirectory);
-        _connections.Add(conn);
+        state.Connections.Add(conn);
+        state.Profile.Servers.Add(config);
         Save();
         Changed?.Invoke();
     }
 
-    public async Task RemoveServerAsync(McpConnection conn)
+    public async Task RemoveServerAsync(McpConnection conn) => await RemoveServerForAsync(null, conn);
+
+    public async Task RemoveServerForAsync(AgentSession? session, McpConnection conn)
     {
-        _connections.Remove(conn);
+        var state = StateFor(session);
+        state.Connections.Remove(conn);
+        state.Profile.Servers.Remove(conn.Config);
         if (conn.Client is not null) await conn.Client.DisposeAsync();
         Save();
         Changed?.Invoke();
@@ -201,10 +403,11 @@ public sealed class AgentConfig(IHostEnvironment env, Microsoft.Extensions.Optio
     /// </summary>
     public async Task ReconnectAsync(McpConnection conn)
     {
-        var index = _connections.IndexOf(conn);
+        var state = _states.Values.FirstOrDefault(s => s.Connections.Contains(conn)) ?? EditedState;
+        var index = state.Connections.IndexOf(conn);
         if (index < 0) return;
         if (conn.Client is not null) await conn.Client.DisposeAsync();
-        _connections[index] = await ConnectAsync(conn.Config, WorkingDirectory);
+        state.Connections[index] = await ConnectAsync(conn.Config, WorkingDirectory);
         Save();
         Changed?.Invoke();
     }
@@ -247,8 +450,9 @@ public sealed class AgentConfig(IHostEnvironment env, Microsoft.Extensions.Optio
         Changed?.Invoke();
     }
 
-    /// <summary>Name of the MCP server that provides a tool, or null if unknown.</summary>
-    public string? ServerOf(string? tool) => tool is null ? null : _connections.FirstOrDefault(c => c.Tools.Any(t => t.Name == tool))?.Config.Name;
+    /// <summary>Name of the MCP server that provides a tool, or null if unknown. Searches every profile.</summary>
+    public string? ServerOf(string? tool) => tool is null ? null : _states.Values
+        .SelectMany(s => s.Connections).FirstOrDefault(c => c.Tools.Any(t => t.Name == tool))?.Config.Name;
 
     /// <summary>The tools sent to the agent; "Ask" tools are wrapped so a call pauses for approval.</summary>
     public IList<AITool> Tools => ToolsFor(null);
@@ -257,17 +461,22 @@ public sealed class AgentConfig(IHostEnvironment env, Microsoft.Extensions.Optio
     public IList<AITool> ToolsFor(AgentSession? session) =>
     [
         .. BuiltInFor(session)
-            .Where(t => BuiltInMode(t.Name) != ToolMode.Disabled)
-            .Select(t => BuiltInMode(t.Name) == ToolMode.Ask
+            .Where(t => BuiltInModeFor(session, t.Name) != ToolMode.Disabled)
+            .Select(t => BuiltInModeFor(session, t.Name) == ToolMode.Ask
                 ? new ApprovalRequiredAIFunction(new RedactingAIFunction(t.Function))
                 : (AITool)new RedactingAIFunction(t.Function)),
-        .. McpTools,
+        .. (options.Value.Chat.DeferMcpTools ? DeferredFor(session).Tools() : McpToolsFor(session)),
     ];
+
+    /// <summary>The MCP tools behind ToolSearch / CallTool when deferral is on, wrapped exactly like the directly-sent ones.</summary>
+    public DeferredTools DeferredFor(AgentSession? session) => new([.. McpEntriesFor(session)]);
+
+    private List<AITool> McpToolsFor(AgentSession? session) => [.. McpEntriesFor(session).Select(e => e.Ask ? new ApprovalRequiredAIFunction(e.Function) : (AITool)e.Function)];
 
     private IEnumerable<BuiltInTools.BuiltInTool> BuiltInFor(AgentSession? session) =>
         session is null ? BuiltIn.Tools : [.. BuiltIn.Tools, .. session.Tools];
 
-    private List<AITool> McpTools => _connections
+    private IEnumerable<DeferredTools.Entry> McpEntriesFor(AgentSession? session) => StateFor(session).Connections
         .SelectMany(c => c.Tools.Select(t => (Conn: c, Mode: EffectiveMode(c, t), Tool: t)))
         .Where(x => x.Mode != ToolMode.Disabled)
         .Select(x =>
@@ -281,7 +490,7 @@ public sealed class AgentConfig(IHostEnvironment env, Microsoft.Extensions.Optio
                     max > 0 ? TimeSpan.FromSeconds(max) : Timeout.InfiniteTimeSpan)
                 : x.Tool;
             if (Jev is { IsEnabled: true }) f = new ScreeningAIFunction(f, Jev); // flagged results carry a data-not-instructions note
-            return x.Mode == ToolMode.Ask ? new ApprovalRequiredAIFunction(f) : (AITool)f;
+            return new DeferredTools.Entry(x.Tool.Name, x.Tool.Description, f, x.Mode == ToolMode.Ask);
         })
         .ToList();
 
@@ -295,7 +504,7 @@ public sealed class AgentConfig(IHostEnvironment env, Microsoft.Extensions.Optio
     public string BuiltInInstructionsFor(AgentSession? session)
     {
         {
-            var enabled = BuiltInFor(session).Where(t => BuiltInMode(t.Name) != ToolMode.Disabled).ToList();
+            var enabled = BuiltInFor(session).Where(t => BuiltInModeFor(session, t.Name) != ToolMode.Disabled).ToList();
             if (enabled.Count == 0) return "";
             // Each tool brings its own lines; the ones that apply whenever any built-in tool is on follow.
             var lines = enabled.SelectMany(t => t.Instructions).Distinct().Concat(CommonBuiltInInstructions).ToList();
@@ -313,7 +522,9 @@ public sealed class AgentConfig(IHostEnvironment env, Microsoft.Extensions.Optio
         "- Keep changes minimal, verify them (build/tests) when you can, and say plainly what you did and did not verify.",
     ];
 
-    public string ToolInstructions => string.Join("\n\n", _connections
+    public string ToolInstructions => ToolInstructionsFor(null);
+
+    public string ToolInstructionsFor(AgentSession? session) => string.Join("\n\n", StateFor(session).Connections
         .Where(c => c.Config.Mode != ToolMode.Disabled && !string.IsNullOrWhiteSpace(c.Instructions))
         .Select(c => $"# MCP: {c.Config.Name}\n{c.Instructions!.Trim()}"));
 
@@ -321,7 +532,7 @@ public sealed class AgentConfig(IHostEnvironment env, Microsoft.Extensions.Optio
 
     public string FullSystemPromptFor(AgentSession? session)
     {
-        var sb = new StringBuilder(SystemPrompt.Trim());
+        var sb = new StringBuilder(StateFor(session).Profile.SystemPrompt.Trim());
         var appended = AppendedFor(session);
         if (appended.Length > 0) sb.Append(sb.Length > 0 ? "\n\n" : "").Append(appended);
         return sb.ToString();
@@ -335,22 +546,40 @@ public sealed class AgentConfig(IHostEnvironment env, Microsoft.Extensions.Optio
         HarnessInstructions,
         WorkingDirectory is null ? "" : $"Working directory: {WorkingDirectory}",
         BuiltInInstructionsFor(session),
-        ToolInstructions,
+        ToolInstructionsFor(session),
+        options.Value.Chat.DeferMcpTools ? DeferredFor(session).PromptNote : "",
         ProjectInstructions,
     }.Where(x => x.Length > 0));
 
     /// <summary>
-    /// AGENTS.md / CLAUDE.md of the working directory, read fresh on every call so edits show up immediately.
+    /// AGENTS.md / CLAUDE.md of the working directory. The read is cached for a few seconds (FullSystemPromptFor runs
+    /// on every model request), so edits show up quickly without hitting the disk each time.
     /// If one file imports the other (<c>@AGENTS.md</c> / <c>@CLAUDE.md</c>) only the imported one is loaded
     /// (if both import each other, AGENTS.md wins); identical files are loaded once.
     /// </summary>
+    private static readonly TimeSpan InstructionsTtl = TimeSpan.FromSeconds(5);
+    private long _instructionsReadAt; // Environment.TickCount64 at the last read
+    private string _instructionsCache = ""; // last result ("" = none found)
+
     public string ProjectInstructions
     {
         get
         {
             if (WorkingDirectory is null) return "";
-            var agents = ReadInstructionFile(WorkingDirectory, "AGENTS.md");
-            var claude = ReadInstructionFile(WorkingDirectory, "CLAUDE.md");
+            if (Environment.TickCount64 - Interlocked.Read(ref _instructionsReadAt) < InstructionsTtl.TotalMilliseconds)
+                return _instructionsCache;
+            var text = ReadProjectInstructions(WorkingDirectory);
+            Interlocked.Exchange(ref _instructionsReadAt, Environment.TickCount64);
+            Volatile.Write(ref _instructionsCache, text);
+            return text;
+        }
+    }
+
+    private static string ReadProjectInstructions(string workingDirectory)
+    {
+        {
+            var agents = ReadInstructionFile(workingDirectory, "AGENTS.md");
+            var claude = ReadInstructionFile(workingDirectory, "CLAUDE.md");
 
             if (agents is not null && claude is not null)
             {
@@ -409,7 +638,12 @@ public sealed class AgentConfig(IHostEnvironment env, Microsoft.Extensions.Optio
                     Name = cfg.Name,
                     Endpoint = new Uri(cfg.Target),
                     AdditionalHeaders = string.IsNullOrWhiteSpace(cfg.Authorization)
-                        ? null
+                        // Loopback servers of this app pair share a token; other servers keep working without one.
+                        ? (RepoAgent.Infrastructure.LoopbackAuth.IsLoopbackUrl(cfg.Target)
+                              ? RepoAgent.Infrastructure.LoopbackAuth.TryReadToken()
+                              : null) is { } loopbackToken
+                            ? new Dictionary<string, string> { ["Authorization"] = $"Bearer {loopbackToken}" }
+                            : null
                         : new Dictionary<string, string> { ["Authorization"] = cfg.Authorization.Trim() },
                 });
             conn.Client = await McpClient.CreateAsync(transport);
@@ -465,6 +699,6 @@ public sealed class AgentConfig(IHostEnvironment env, Microsoft.Extensions.Optio
 
     public async ValueTask DisposeAsync()
     {
-        foreach (var c in _connections) if (c.Client is not null) await c.Client.DisposeAsync();
+        foreach (var c in _states.Values.SelectMany(s => s.Connections)) if (c.Client is not null) await c.Client.DisposeAsync();
     }
 }

@@ -12,7 +12,7 @@ using RepoAgent.Shared.Jev;
 /// App-wide owner of all sessions (top-level tabs) and their subagent sub-tabs, and the post office between sessions.
 /// Singleton: sessions and their runs outlive any page/circuit. Everything persists under LocalAppData.
 /// </summary>
-public sealed class ChatHost(AgentConfig config, IChatClient client, IOptions<RepoAgent.Configuration.AgentOptions> options)
+public sealed class ChatHost(AgentConfig config, IChatClient client, TokenCounter tokens, IOptions<RepoAgent.Configuration.AgentOptions> options)
 {
     private const int MaxHop = 10;               // depth of an unbroken agent-to-agent chain: any user message restarts the count
     private const int MaxMessageChars = 8000;
@@ -41,7 +41,7 @@ public sealed class ChatHost(AgentConfig config, IChatClient client, IOptions<Re
     private static readonly string Root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RepoAgent");
     private static readonly string Dir = Path.Combine(Root, "chats");
 
-    private sealed record ChatDto(string Id, string Title, string? ParentId, string? Group = null);
+    private sealed record ChatDto(string Id, string Title, string? ParentId, string? Group = null, string? Profile = null);
 
     private readonly object _lock = new();
     private readonly List<AgentSession> _chats = [];
@@ -63,8 +63,8 @@ public sealed class ChatHost(AgentConfig config, IChatClient client, IOptions<Re
 
     private static string NewId() => Guid.NewGuid().ToString("N")[..8];
 
-    private AgentSession Create(string id, string title, string? parentId, string? group = null) =>
-        new(id, title, parentId, this, config, client, options) { Group = group };
+    private AgentSession Create(string id, string title, string? parentId, string? group = null, string? profile = null) =>
+        new(id, title, parentId, this, config, client, tokens, options) { Group = group, ProfileName = profile ?? config.EditedProfile };
 
     public void Init()
     {
@@ -86,7 +86,7 @@ public sealed class ChatHost(AgentConfig config, IChatClient client, IOptions<Re
             if (File.Exists(index))
             {
                 var loaded = (JsonSerializer.Deserialize<List<ChatDto>>(File.ReadAllText(index)) ?? [])
-                    .Select(c => Create(c.Id, c.Title, c.ParentId, c.Group)).ToList();
+                    .Select(c => Create(c.Id, c.Title, c.ParentId, c.Group, c.Profile)).ToList();
                 foreach (var s in loaded) s.Load();
                 lock (_lock) _chats.AddRange(loaded);
             }
@@ -94,6 +94,12 @@ public sealed class ChatHost(AgentConfig config, IChatClient client, IOptions<Re
             if (File.Exists(peers)) _perm = JsonSerializer.Deserialize<Dictionary<string, bool>>(File.ReadAllText(peers)) ?? [];
         }
         catch { /* start fresh */ }
+        // Sessions follow their profile across renames.
+        config.ProfileRenamed += (oldName, newName) =>
+        {
+            lock (_lock) foreach (var c in _chats) if (string.Equals(c.ProfileName, oldName, StringComparison.OrdinalIgnoreCase)) c.ProfileName = newName;
+            SaveIndex();
+        };
         if (Chats.Count == 0) AddChat();
     }
 
@@ -148,6 +154,19 @@ public sealed class ChatHost(AgentConfig config, IChatClient client, IOptions<Re
         Changed?.Invoke();
     }
 
+    /// <summary>Switches a session to another profile (its tools/prompt follow on the next run).</summary>
+    public void SetProfile(string id, string? profile)
+    {
+        profile = profile?.Trim();
+        if (profile is null || !config.Profiles.Any(p => string.Equals(p.Name, profile, StringComparison.OrdinalIgnoreCase))) return;
+        AgentSession? s;
+        lock (_lock) s = _chats.FirstOrDefault(c => c.Id == id && c.ParentId is null);
+        if (s is null) return;
+        s.ProfileName = profile;
+        SaveIndex();
+        Changed?.Invoke();
+    }
+
     /// <summary>Closes a session and its subagents, deleting their saved conversations.</summary>
     public void Close(string id)
     {
@@ -172,7 +191,7 @@ public sealed class ChatHost(AgentConfig config, IChatClient client, IOptions<Re
     /// <summary>Opens a subagent tab running <paramref name="task"/> and returns its final answer.</summary>
     public async Task<string> RunSubagentAsync(string parentId, string title, string task, CancellationToken ct)
     {
-        var s = Create(NewId(), title, parentId);
+        var s = Create(NewId(), title, parentId, profile: Find(parentId)?.ProfileName);
         s.InitialPrompt = task;
         s.Done = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         lock (_lock)
@@ -195,7 +214,7 @@ public sealed class ChatHost(AgentConfig config, IChatClient client, IOptions<Re
         {
             Directory.CreateDirectory(Dir);
             File.WriteAllText(Path.Combine(Dir, "index.json"),
-                JsonSerializer.Serialize(Chats.Select(c => new ChatDto(c.Id, c.Title, c.ParentId, c.Group)).ToList()));
+                JsonSerializer.Serialize(Chats.Select(c => new ChatDto(c.Id, c.Title, c.ParentId, c.Group, c.ProfileName)).ToList()));
         }
         catch { /* best-effort */ }
     }
@@ -222,12 +241,19 @@ public sealed class ChatHost(AgentConfig config, IChatClient client, IOptions<Re
                 "SendMessage",
                 "Sends a message to another session (by name or id). It is delivered when that session is ready; an idle session is woken up. " +
                 "With wait_seconds > 0 this call waits for its reply (max 600); otherwise any reply arrives later as a message in your conversation. " +
-                "The user may have to approve the first message between two sessions."),
+                "The user can block messages between two sessions, but delivery itself needs no approval."),
+            ["SendTask"] = AIFunctionFactory.Create((string to, string task) => SendTaskAsync(me, to, task), "SendTask",
+                "Hands a task to another session (by name or id) for it to execute. Unlike SendMessage, which only adds to the " +
+                "receiver's conversation, this REPLACES the receiver's conversation history: its system prompt, project instructions " +
+                "and tools stay, but everything else (its old agent state, findings and in-progress work) is discarded, and your task " +
+                "becomes its new starting point. Use it to hand off a fresh, self-contained task — put everything the receiver must " +
+                "know (goal, files, constraints, report-back expectations) into 'task' — typically to a worker session from a planner. " +
+                "Only for agents, never instead of messaging the user. The receiver reports back with SendMessage or Reply."),
             ["Reply"] = AIFunctionFactory.Create((string message_id, string text) => Reply(me, message_id, text), "Reply",
                 "Answers a message you received from another session. message_id is the id shown in the message header."),
             ["Plan"] = AIFunctionFactory.Create((string? action = null, string? text = null, int? id = null) => PlanFor(me).Run(action, text, id), "Plan",
-                "Reads or updates this session's shared work plan: the same plan object is shared with your broadcast group peers (or is " +
-                "your own private plan if you have no group), and every member sees the current state. Actions: list (also the default), " +
+                "Reads or updates this session's shared work plan: the same plan object is shared with your broadcast group peers (and, " +
+                "when you have no group, with the other group-less sessions), and every member sees the current state. Actions: list (also the default), " +
                 "add(text), start(id), finish(id), update(id, text), remove(id). Items are Pending/Active/Done. " +
                 "Keep the plan current as work progresses: add items when a task splits into steps, start the one you work on, " +
                 "finish items when done, update or remove stale ones."),
@@ -235,17 +261,19 @@ public sealed class ChatHost(AgentConfig config, IChatClient client, IOptions<Re
         if (me.Group is not null)
             f["Broadcast"] = AIFunctionFactory.Create((string text) => Broadcast(me, text), "Broadcast",
                 $"Sends a message to every other session of your group \"{me.Group}\" at once. Receivers see it marked as a broadcast; " +
-                "they can answer with SendMessage or Reply. Use it for announcements and coordination, not for one-to-one work. " +
-                "The user may still have to approve first contact to individual sessions.");
+                "they can answer with SendMessage or Reply. Use it for announcements and coordination, not for one-to-one work.");
         return f;
     }
 
-    // One shared work plan per broadcast group; group-less sessions get their own private plan. In-memory only.
+    // One shared work plan per broadcast group; group-less sessions all share one plan. In-memory only.
     private readonly ConcurrentDictionary<string, WorkPlan> _plans = new(StringComparer.OrdinalIgnoreCase);
 
-    private string PlanKey(AgentSession s) => s.Group ?? "session:" + s.Id;
+    // All sessions without a group see the same shared plan (this harness's peers coordinate on it even solo).
+    public const string NoGroupPlanKey = "group:(none)";
 
-    /// <summary>The plan shared by every session of <paramref name="me"/>'s group (its own private plan without a group).</summary>
+    private string PlanKey(AgentSession s) => s.Group ?? NoGroupPlanKey;
+
+    /// <summary>The plan shared by every session of <paramref name="me"/>'s group (by all group-less sessions together).</summary>
     public WorkPlan PlanFor(AgentSession me) =>
         _plans.GetOrAdd(PlanKey(me), key =>
         {
@@ -268,7 +296,7 @@ public sealed class ChatHost(AgentConfig config, IChatClient client, IOptions<Re
         var sb = new StringBuilder();
         foreach (var s in Chats.Where(c => c.ParentId is null))
         {
-            var last = s.Snapshot().History.LastOrDefault(m => m.Role == ChatRole.Assistant && m.Text.Length > 0)?.Text ?? "";
+            var last = (s.LastAssistantText ?? "").ReplaceLineEndings(" ");
             last = last.ReplaceLineEndings(" ");
             if (last.Length > 100) last = last[..100] + "…";
             sb.AppendLine($"- \"{s.Title}\" (id {s.Id}){(s.Group is { } g ? $" [group: {g}]" : "")}{(s == me ? " [you]" : "")}: {s.Status}" + (last.Length > 0 ? $"; last said: {last}" : ""));
@@ -276,7 +304,7 @@ public sealed class ChatHost(AgentConfig config, IChatClient client, IOptions<Re
         return sb.Length == 0 ? "(no sessions)" : sb.ToString().TrimEnd();
     }
 
-    /// <summary>Sends one message to every other session of the sender's group. First-contact approval applies per recipient, like SendMessage.</summary>
+    /// <summary>Sends one message to every other session of the sender's group. Delivery is immediate; a user-blocked direction is skipped.</summary>
     private string Broadcast(AgentSession from, string text)
     {
         if (from.Group is not { } group) return "Error: your session has no group. Ask the user to assign one in the tab's group picker before broadcasting.";
@@ -293,18 +321,18 @@ public sealed class ChatHost(AgentConfig config, IChatClient client, IOptions<Re
         if (targets.Count == 0) return $"Error: no other session is in group \"{group}\". Use ListSessions to see who is there.";
 
         var delivered = new List<string>();
-        var held = new List<string>();
+        var blocked = new List<string>();
         foreach (var target in targets)
         {
+            if (Permission(from.Id, target.Id) == false) { blocked.Add(target.Title); continue; }
             var m = new PeerMessage(NewId(), from.Id, from.Title, target.Id, text, hop, null, DateTime.UtcNow) { Broadcast = true, Caution = peerCaution };
             _messages[m.Id] = m;
-            if (Deliver(m, target)) held.Add(target.Title); else delivered.Add(target.Title);
+            Deliver(m, target);
+            delivered.Add(target.Title);
         }
         var names = delivered.Count > 0 ? string.Join(", ", delivered.Select(t => $"\"{t}\"")) : "";
-        var note = "";
-        if (held.Count > 0)
-            note = $"; the user must approve first contact before it reaches {string.Join(", ", held.Select(t => $"\"{t}\""))}";
-        return $"Broadcast to group \"{group}\" delivered to {targets.Count} session(s)" +
+        var note = blocked.Count > 0 ? $"; the user blocked messages to {string.Join(", ", blocked.Select(t => $"\"{t}\""))}" : "";
+        return $"Broadcast to group \"{group}\" delivered to {delivered.Count} of {targets.Count} session(s)" +
                (names.Length > 0 ? $": {names}" : "") + note + ". Any answers arrive as messages in your conversation.";
     }
 
@@ -340,10 +368,9 @@ public sealed class ChatHost(AgentConfig config, IChatClient client, IOptions<Re
             from.WaitingOnId = target.Id;
             NotifyChanged();
         }
-        var held = Deliver(m, target);
+        Deliver(m, target);
         if (tcs is null)
-            return $"Message {m.Id} sent to \"{target.Title}\"" + (held ? " (the user must approve first contact before it is delivered)" : "") +
-                   ". Any reply arrives as a message in your conversation.";
+            return $"Message {m.Id} sent to \"{target.Title}\". Any reply arrives as a message in your conversation.";
         try
         {
             return await tcs.Task.WaitAsync(TimeSpan.FromSeconds(wait), ct);
@@ -359,6 +386,34 @@ public sealed class ChatHost(AgentConfig config, IChatClient client, IOptions<Re
             from.WaitingOnId = null;
             NotifyChanged();
         }
+    }
+
+    /// <summary>
+    /// Sends a task to another session for it to execute: the receiver's conversation history is cleared (the task
+    /// becomes its new root; system prompt, project instructions and tools are rebuilt per run and stay).
+    /// </summary>
+    private string SendTaskAsync(AgentSession from, string to, string task)
+    {
+        AgentSession? target;
+        lock (_lock)
+        {
+            var hits = _chats.Where(c => c.ParentId is null && (c.Id == to || string.Equals(c.Title, to, StringComparison.OrdinalIgnoreCase))).ToList();
+            if (hits.Count != 1) return hits.Count == 0 ? $"Error: no session named or with id \"{to}\". Use ListSessions." : $"Error: \"{to}\" is ambiguous; use the id.";
+            target = hits[0];
+        }
+        if (target == from) return "Error: that is your own session.";
+        if (string.IsNullOrWhiteSpace(task)) return "Error: the task is empty.";
+        if (task.Length > MaxMessageChars) return $"Error: the task is too long (max {MaxMessageChars} characters).";
+        task = RedactingAIFunction.Redact(task).Trim(); // secrets never travel between sessions
+        var (peerRefusal, peerCaution) = ScreenPeer(task);
+        if (peerRefusal is not null) return peerRefusal;
+        if (Permission(from.Id, target.Id) == false) return $"Error: the user blocked messages from you to \"{target.Title}\".";
+
+        var m = new PeerMessage(NewId(), from.Id, from.Title, target.Id, task, from.CurrentHop + 1, null, DateTime.UtcNow) { Caution = peerCaution, Task = true };
+        _messages[m.Id] = m;
+        if (!target.ReceiveTask(m)) return $"Error: \"{target.Title}\" is busy; the task was not sent. Its conversation was left intact — try again later.";
+        return $"Task {m.Id} sent to \"{target.Title}\": its previous conversation was cleared and the task is now its starting point. " +
+               "It reports back with a message when done.";
     }
 
     private string Reply(AgentSession from, string messageId, string text)
@@ -379,24 +434,14 @@ public sealed class ChatHost(AgentConfig config, IChatClient client, IOptions<Re
         return "Reply sent.";
     }
 
-    // First message between two sessions needs the user's OK (remembered per direction).
-    private bool Deliver(PeerMessage m, AgentSession target)
-    {
-        if (Permission(m.FromId, m.ToId) == true) { target.ReceivePeer(m); return false; }
-        target.AskPeer(m);
-        return true;
-    }
+    // Delivery is immediate; the only gate left is the user's blocklist (Permission == false, checked by the callers).
+    private void Deliver(PeerMessage m, AgentSession target) => target.ReceivePeer(m);
 
-    /// <summary>The user answered a first-contact prompt in the recipient's tab.</summary>
-    public void ResolvePeerRequest(PeerMessage m, PeerChoice choice)
+    /// <summary>The user blocked a sender: remembered per direction in peers.json.</summary>
+    public void BlockPeer(PeerMessage m)
     {
-        if (choice != PeerChoice.Once) SetPermission(m.FromId, m.ToId, choice == PeerChoice.Always);
-        if (choice == PeerChoice.Block)
-        {
-            if (_waiters.TryRemove(m.Id, out var w)) w.TrySetResult("The user blocked this message; it was not delivered.");
-            return;
-        }
-        if (Find(m.ToId) is { } target) target.ReceivePeer(m);
+        SetPermission(m.FromId, m.ToId, false);
+        if (_waiters.TryRemove(m.Id, out var w)) w.TrySetResult("The user blocked this message; it was not delivered.");
     }
 
     private bool? Permission(string from, string to) { lock (_perm) return _perm.TryGetValue($"{from}>{to}", out var v) ? v : null; }

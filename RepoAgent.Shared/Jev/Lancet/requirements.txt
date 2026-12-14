@@ -1,0 +1,5 @@
+# CPU inference only; no torch, transformers, or model download required.
+# Upstream pins (numpy 2.5.3, tokenizers 0.23.2, onnxruntime 1.32.0) need Python 3.12+; ranges keep 3.11 working.
+numpy>=2.0,<3
+tokenizers>=0.20
+onnxruntime>=1.20

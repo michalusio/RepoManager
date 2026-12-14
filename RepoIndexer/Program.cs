@@ -86,6 +86,26 @@ builder.Services
 
 var app = builder.Build();
 
+// --- Loopback hardening: Host check (DNS-rebinding) + shared bearer token (cross-origin) -----------------
+// A web page can send requests to 127.0.0.1 but (unlike a DNS-rebindable domain) cannot read responses without
+// the token; a rebound domain fails the Host check. /health stays open for `docker compose --wait`-style probes.
+var loopbackToken = LoopbackAuth.GetOrCreateToken();
+app.Use(async (ctx, next) =>
+{
+    if (!LoopbackAuth.IsLoopbackHost(ctx.Request.Host.Host))
+    {
+        ctx.Response.StatusCode = StatusCodes.Status403Forbidden;
+        return;
+    }
+    if (!ctx.Request.Path.StartsWithSegments("/health") && !LoopbackAuth.HasValidToken(
+            ctx.Request.Headers.Authorization.FirstOrDefault(), loopbackToken))
+    {
+        ctx.Response.StatusCode = StatusCodes.Status401Unauthorized;
+        return;
+    }
+    await next();
+});
+
 // Startup order matters: services up -> embedding model present -> schema.
 var stopping = app.Lifetime.ApplicationStopping;
 await app.Services.GetRequiredService<DockerComposeBootstrapper>().EnsureAsync(stopping);
@@ -98,7 +118,8 @@ app.MapGet("/health", () => Results.Ok(new { status = "ok" }));
 
 // Warm-up for launch scripts: registers the worktree's repository if needed, indexes the worktree and returns
 // when it is searchable, so the agent's first tool call doesn't pay for it.
-//   curl -fsS -X POST "http://127.0.0.1:5199/sync?worktree=<path>&timeout=300"
+//   curl -fsS -X POST -H "Authorization: Bearer $(cat "$LOCALAPPDATA/RepoManager/loopback-token.txt")" \
+//     "http://127.0.0.1:5199/sync?worktree=<path>&timeout=300"
 app.MapPost("/sync", async (string worktree, int? timeout, IndexSync sync, CancellationToken ct) =>
 {
     var limit = timeout is null ? (TimeSpan?)null : TimeSpan.FromSeconds(Math.Clamp(timeout.Value, 1, 3600));

@@ -1,0 +1,80 @@
+@* Profile selector for the MCP/Prompt tabs: which profile their settings edit,
+   plus add/rename/delete. One instance per tab; both stay in sync via Config.Changed. *@
+@implements IDisposable
+@inject AgentConfig Config
+
+<div class="row profilebar">
+    <b>Profile:</b>
+    <select value="@Config.EditedProfile" @onchange="OnSelect">
+        @foreach (var p in Config.Profiles)
+        {
+            <option value="@p.Name">@p.Name</option>
+        }
+    </select>
+    <span class="hint">Each session picks its own profile in its tab; this selects the one edited here.</span>
+    <span style="flex:1"></span>
+    @if (_renaming)
+    {
+        <input @ref="_renameRef" placeholder="New name" value="@_newName" @onchange="OnRename" @onkeydown="OnRenameKey" @onblur="CancelRename" />
+    }
+    else
+    {
+        <button style="flex:0" title="Rename this profile" @onclick="StartRename">Rename</button>
+    }
+    <button style="flex:0" disabled="@(Config.Profiles.Count <= 1)" title="Delete this profile (sessions on it fall back to another)" @onclick="Delete">Delete</button>
+    @if (_adding)
+    {
+        <input @ref="_addRef" placeholder="New profile name" value="@_newName" @oninput="OnAddInput" @onchange="Add" @onkeydown="OnAddKey" @onblur="CancelAdd" />
+    }
+    else
+    {
+        <button style="flex:0" title="Add a profile" @onclick="StartAdd">+ Profile</button>
+    }
+    @if (_error is not null) { <span class="err">@_error</span> }
+</div>
+
+@code {
+    private bool _adding, _renaming;
+    private string _newName = "";
+    private string? _error;
+    private ElementReference _addRef, _renameRef;
+    private bool _focusAdd, _focusRename;
+
+    protected override void OnInitialized() => Config.Changed += OnChanged;
+    public void Dispose() => Config.Changed -= OnChanged;
+
+    // Another instance (the other tab) may have added/deleted profiles.
+    private void OnChanged() => _ = InvokeAsync(StateHasChanged);
+
+    private void OnSelect(ChangeEventArgs e) => Config.EditedProfile = e.Value?.ToString() ?? Config.EditedProfile;
+
+    private void StartAdd() { _adding = true; _newName = ""; _focusAdd = true; }
+    private void StartRename() { _renaming = true; _newName = Config.EditedProfile; _focusRename = true; }
+    private void OnAddInput(ChangeEventArgs e) => _newName = e.Value?.ToString() ?? "";
+    private void OnAddKey(KeyboardEventArgs e) { if (e.Key == "Escape") CancelAdd(); }
+    private void OnRenameKey(KeyboardEventArgs e) { if (e.Key == "Escape") CancelRename(); }
+    private void CancelAdd() { _adding = false; _newName = ""; }
+    private void CancelRename() { _renaming = false; _newName = ""; }
+
+    private void Add()
+    {
+        _error = Config.AddProfile(_newName);
+        _adding = false;
+        _newName = "";
+    }
+
+    private void OnRename(ChangeEventArgs e)
+    {
+        if (e.Value?.ToString() is { } name) _error = Config.RenameProfile(Config.EditedProfile, name);
+        _renaming = false;
+        _newName = "";
+    }
+
+    private void Delete() => _error = Config.RemoveProfile(Config.EditedProfile);
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (_focusAdd) { _focusAdd = false; await _addRef.FocusAsync(); }
+        if (_focusRename) { _focusRename = false; await _renameRef.FocusAsync(); }
+    }
+}

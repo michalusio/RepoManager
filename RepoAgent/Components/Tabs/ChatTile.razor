@@ -37,7 +37,7 @@
             <div class="m @m.Kind">
                 @if (m.Detail is not null)
                 {
-                    <details open="@((m.Request is not null && m.Approved is null) || m.Peer is not null)"><summary>@m.Text</summary><pre>@m.Detail</pre></details>
+                    <details open="@((m.Request is not null && m.Approved is null) || m.IsRunning)"><summary>@m.Text</summary><pre>@ShowDetail(m)</pre></details>
                 }
                 else if (m.Kind == "text" || m.Kind == "user")
                 {
@@ -54,14 +54,6 @@
                 @if (m.Images is not null)
                 {
                     @foreach (var img in m.Images) { <img src="@img" /> }
-                }
-                @if (m.Peer is not null)
-                {
-                    <div class="row" style="margin-top:6px">
-                        <button style="flex:0;white-space:nowrap" @onclick="() => Info.DecidePeer(m, PeerChoice.Once)">Allow once</button>
-                        <button style="flex:0;white-space:nowrap" @onclick="() => Info.DecidePeer(m, PeerChoice.Always)">Always allow</button>
-                        <button style="flex:0;background:#8a3a3a" @onclick="() => Info.DecidePeer(m, PeerChoice.Block)">Block</button>
-                    </div>
                 }
                 @if (m.Request is not null && m.Approved is null)
                 {
@@ -145,6 +137,10 @@
         if (_focus) { _focus = false; await _ref.FocusAsync(); }
         if (_focusGrp) { _focusGrp = false; await _grpRef.FocusAsync(); }
     }
+
+    // Hides the live-output marker; the tail it precedes is what streams into the open <details> while Run works.
+    private static string ShowDetail(ChatItem m) =>
+        m.Detail?.Replace(ChatItem.RunningMark, "") ?? "";
 
     private static string GrpStyle(string group)
     {

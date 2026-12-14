@@ -139,7 +139,8 @@ wt=$(git -C "$wt" rev-parse --show-toplevel)
 # (paths with spaces/special characters must be URL-encoded in the query string)
 
 # optional warm-up: registers the repo if needed and returns when the worktree is searchable
-curl -fsS -X POST "http://127.0.0.1:5199/sync?worktree=$wt&timeout=300"
+curl -fsS -X POST -H "Authorization: Bearer $(cat "$LOCALAPPDATA/RepoManager/loopback-token.txt")" \
+    "http://127.0.0.1:5199/sync?worktree=$wt&timeout=300"
 
 cfg="{\"mcpServers\":{\"repo-indexer\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:5199/mcp?worktree=$wt\"}}}"
 (cd "$wt" && claude --strict-mcp-config --mcp-config "$cfg" -p "$PROMPT")

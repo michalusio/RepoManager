@@ -1,0 +1,62 @@
+{
+  "format": "lancet-web-head-2",
+  "dtype": "float32",
+  "byteOrder": "little",
+  "order": "C",
+  "hidden": 768,
+  "projDim": 256,
+  "normEps": 1e-05,
+  "tensors": [
+    {
+      "name": "projection",
+      "shape": [
+        256,
+        1536
+      ],
+      "offset": 0,
+      "bytes": 1572864
+    },
+    {
+      "name": "norm_weight",
+      "shape": [
+        256
+      ],
+      "offset": 1572864,
+      "bytes": 1024
+    },
+    {
+      "name": "norm_bias",
+      "shape": [
+        256
+      ],
+      "offset": 1573888,
+      "bytes": 1024
+    },
+    {
+      "name": "head_weight",
+      "shape": [
+        2,
+        256
+      ],
+      "offset": 1574912,
+      "bytes": 2048
+    },
+    {
+      "name": "head_bias",
+      "shape": [
+        2
+      ],
+      "offset": 1576960,
+      "bytes": 8
+    }
+  ],
+  "bin": {
+    "file": "head.bin",
+    "bytes": 1576968,
+    "sha256": "5592c6decfb44f3f508b9da4d6ac7e457ef995cd5db59486f5d738c4828055f6"
+  },
+  "source": {
+    "file": "head.npz",
+    "sha256": "8fc5ceca01e15497ac591cfa5eefaa18e9932540d6e9ff8ff77261a0edfe3f4f"
+  }
+}

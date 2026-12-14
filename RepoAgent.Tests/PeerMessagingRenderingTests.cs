@@ -68,38 +68,6 @@ public class PeerMessagingRenderingTests : IDisposable
         Assert.DoesNotContain("Message id:", item.Wire);
     }
 
-    // ------------------------------------------------- AskPeer wording
-
-    [Fact]
-    public void AskPeerPromptsForADirectMessage()
-    {
-        var me = _fx.Add("Alice");
-        me.Group = "team";
-        var m = new PeerMessage("mid1", "other", "Bob", me.Id, "psst", 1, null, DateTime.UtcNow);
-
-        me.AskPeer(m);
-
-        var ask = PeerHostFixture.Items(me).Single(i => i.Peer is not null);
-        Assert.Equal("peer ask", ask.Kind);
-        Assert.Equal("✉ \"Bob\" wants to send this session a message", ask.Text);
-        Assert.Equal("psst", ask.Detail);
-    }
-
-    [Fact]
-    public void AskPeerPromptsForABroadcastToYourGroup()
-    {
-        var me = _fx.Add("Alice");
-        me.Group = "team";
-        var m = new PeerMessage("mid1", "other", "Bob", me.Id, "team news", 1, null, DateTime.UtcNow) { Broadcast = true };
-
-        me.AskPeer(m);
-
-        var ask = PeerHostFixture.Items(me).Single(i => i.Peer is not null);
-        Assert.Equal("peer ask", ask.Kind);
-        Assert.Equal("✉ \"Bob\" wants to broadcast this to the \"team\" group", ask.Text);
-        Assert.Equal("team news", ask.Detail);
-    }
-
     // ------------------------------------------------- SetGroup
 
     [Fact]
