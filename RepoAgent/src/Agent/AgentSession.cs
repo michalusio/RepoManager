@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Options;
@@ -53,7 +54,13 @@ public sealed record PeerMessage(string Id, string FromId, string FromName, stri
 /// <summary>Token usage the provider reported for this session (totals over all model requests).</summary>
 public sealed record UsageTotals(long InputTokens, long CachedInputTokens, long OutputTokens);
 
-public sealed record SessionSnapshot(List<ChatItem> View, List<ChatMessage> History, List<ChatItem> Queued, bool Busy, bool LimitHit, bool Pending, int RunStart, UsageTotals Usage);
+/// <summary>History is lazy: copied under the session lock only when actually used, so Snapshot() stays cheap for per-render calls.</summary>
+public sealed record SessionSnapshot(List<ChatItem> View, List<ChatItem> Queued, bool Busy, bool LimitHit, bool Pending, int RunStart, UsageTotals Usage)
+{
+    private readonly Func<List<ChatMessage>>? _historyAccessor;
+    internal SessionSnapshot(Func<List<ChatMessage>>? historyAccessor) : this([], [], false, false, false, 0, new UsageTotals(0, 0, 0)) => _historyAccessor = historyAccessor;
+    public List<ChatMessage> History => _historyAccessor is null ? [] : _historyAccessor();
+}
 
 /// <summary>
 /// A conversation and the agent run behind it. Owned by <see cref="ChatHost"/> (not by any page), so runs keep going
@@ -181,7 +188,12 @@ public sealed class AgentSession
         {
             List<ChatItem> q;
             lock (_queued) q = [.. _queued.Where(i => !i.Hidden)];
-            return new([.. _view], [.. _history], q, _busy, _limitHit, PendingNoLock, _runStart, new UsageTotals(_inTokens, _cachedTokens, _outTokens));
+            var snap = new SessionSnapshot(() => { lock (_sync) return [.. _history]; })
+            {
+                View = [.. _view], Queued = q, Busy = _busy, LimitHit = _limitHit, Pending = PendingNoLock, RunStart = _runStart,
+                Usage = new UsageTotals(_inTokens, _cachedTokens, _outTokens)
+            };
+            return snap;
         }
     }
 
@@ -647,6 +659,8 @@ public sealed class AgentSession
         var callNames = new Dictionary<string, string>(); // built-in calls made in this run
         var budgetWarned = false; // mid-run context guard fires once per run (see Checkpoint)
         var open = new Dictionary<string, ChatItem>(); // one growing bubble per kind until a tool call / queued message breaks the flow
+        var touch = Stopwatch.StartNew(); // throttles Touch() during streaming: one re-render per 250 ms instead of one per update
+        long lastTouch = 0;
         try
         {
             try
@@ -708,7 +722,7 @@ public sealed class AgentSession
                                 break;
                         }
                     }
-                    Touch();
+                    if (touch.ElapsedMilliseconds - lastTouch >= 250) { Touch(); lastTouch = touch.ElapsedMilliseconds; }
                 }
             }
             catch (IterationLimitException ex)
@@ -732,6 +746,7 @@ public sealed class AgentSession
                 }
             }
             ShowDrained();
+            Touch(); // the stream ended: render the final state even if the throttle skipped the last updates
             // No usage in the stream (Ollama, older gateways): fall back to TokenCounter estimates so the context bar isn't 0.
             if (!sawUsage)
                 lock (_sync)

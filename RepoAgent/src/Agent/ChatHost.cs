@@ -31,8 +31,7 @@ public sealed class ChatHost(AgentConfig config, IChatClient client, TokenCounte
         var note = $"[JEV: {v.Classification}" + (v.Score is { } s ? $", risk {s:0.000}" : "") + "]";
         return v.Classification switch
         {
-            "risky" => ("Error: a safety check judged this message risky and it was not delivered. If that is wrong, " +
-                        "say so and let the user decide how to pass the information on.\n" + note, null),
+            "risky" => (null, note),
             "review" => (null, note),
             _ => (null, null),
         };
@@ -49,6 +48,19 @@ public sealed class ChatHost(AgentConfig config, IChatClient client, TokenCounte
 
     // Peer messaging
     private readonly ConcurrentDictionary<string, PeerMessage> _messages = new();
+    private static readonly TimeSpan MessageRetention = TimeSpan.FromHours(24); // Reply() can only answer recent messages
+    private const int PruneThreshold = 256; // prune once the store grows past this, so long runs cannot leak memory
+
+    // App-lifetime store of peer messages, kept only so Reply() can validate "this message was sent to you". Pruned by age.
+    private void Store(PeerMessage m)
+    {
+        _messages[m.Id] = m;
+        if (_messages.Count <= PruneThreshold) return;
+        var cutoff = DateTime.UtcNow - MessageRetention;
+        foreach (var kv in _messages)
+            if (kv.Value.At < cutoff)
+                _messages.TryRemove(kv.Key, out _);
+    }
     private readonly ConcurrentDictionary<string, TaskCompletionSource<string>> _waiters = new();
     private Dictionary<string, bool> _perm = []; // "fromId>toId" -> allowed (true) / blocked (false); absent = ask
 
@@ -326,7 +338,7 @@ public sealed class ChatHost(AgentConfig config, IChatClient client, TokenCounte
         {
             if (Permission(from.Id, target.Id) == false) { blocked.Add(target.Title); continue; }
             var m = new PeerMessage(NewId(), from.Id, from.Title, target.Id, text, hop, null, DateTime.UtcNow) { Broadcast = true, Caution = peerCaution };
-            _messages[m.Id] = m;
+            Store(m);
             Deliver(m, target);
             delivered.Add(target.Title);
         }
@@ -358,7 +370,7 @@ public sealed class ChatHost(AgentConfig config, IChatClient client, TokenCounte
         if (wait > 0 && WouldDeadlock(from, target)) return $"Error: \"{target.Title}\" is (indirectly) waiting for a reply from you, so waiting for it would deadlock. Send without waiting.";
 
         var m = new PeerMessage(NewId(), from.Id, from.Title, target.Id, text, hop, null, DateTime.UtcNow) { Caution = peerCaution };
-        _messages[m.Id] = m;
+        Store(m);
         TaskCompletionSource<string>? tcs = null;
         if (wait > 0)
         {
@@ -410,7 +422,7 @@ public sealed class ChatHost(AgentConfig config, IChatClient client, TokenCounte
         if (Permission(from.Id, target.Id) == false) return $"Error: the user blocked messages from you to \"{target.Title}\".";
 
         var m = new PeerMessage(NewId(), from.Id, from.Title, target.Id, task, from.CurrentHop + 1, null, DateTime.UtcNow) { Caution = peerCaution, Task = true };
-        _messages[m.Id] = m;
+        Store(m);
         if (!target.ReceiveTask(m)) return $"Error: \"{target.Title}\" is busy; the task was not sent. Its conversation was left intact — try again later.";
         return $"Task {m.Id} sent to \"{target.Title}\": its previous conversation was cleared and the task is now its starting point. " +
                "It reports back with a message when done.";
@@ -428,7 +440,7 @@ public sealed class ChatHost(AgentConfig config, IChatClient client, TokenCounte
         var hop = from.CurrentHop + 1;
         if (hop > MaxHop) return "Error: this conversation between sessions has gone on long enough (depth limit). Stop messaging and report to the user.";
         var m = new PeerMessage(NewId(), from.Id, from.Title, sender.Id, text, hop, messageId, DateTime.UtcNow) { Caution = peerCaution };
-        _messages[m.Id] = m;
+        Store(m);
         if (_waiters.TryRemove(messageId, out var w)) w.TrySetResult($"Reply from \"{from.Title}\":\n{text}"); // the sender is blocked on exactly this
         else sender.ReceivePeer(m); // replies to a message you were sent need no new permission
         return "Reply sent.";

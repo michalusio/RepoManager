@@ -342,8 +342,10 @@ public class BuiltInToolsTests
     public async Task RunRoundTripsCommandWithEmbeddedQuotes()
     {
         using var fx = new ToolsFixture();
-        // A single-quoted PowerShell string containing both quote kinds; impossible to pass with -Command quoting.
-        var result = await fx.Tools.Run("Write-Output 'he said \"hi\" to me'");
+        // A single-quoted string containing both quote kinds; impossible to pass with naive -Command quoting.
+        // Run uses PowerShell on Windows and sh elsewhere, so pick the shell-appropriate echo command.
+        var cmd = OperatingSystem.IsWindows() ? "Write-Output 'he said \"hi\" to me'" : "echo 'he said \"hi\" to me'";
+        var result = await fx.Tools.Run(cmd);
         Assert.Contains("he said \"hi\" to me", result);
     }
 
